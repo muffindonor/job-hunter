@@ -1,0 +1,266 @@
+"""Unit tests for the pure logic in job_scraper.py.
+
+Scraping tiers, Ollama and Google Sheets need live services, so they are not
+covered here. Everything below is deterministic and runs offline.
+"""
+import logging
+from datetime import datetime
+
+import pytest
+
+import job_scraper as js
+
+REF = datetime(2026, 10, 21, 7, 0, 0)  # reference "scrape time" for relative dates
+LOG = logging.getLogger("test")
+
+
+# -- normalize_date_posted ----------------------------------------------------
+
+@pytest.mark.parametrize("raw, expected", [
+    ("2026-10-01", "2026-10-01"),            # already ISO: untouched
+    ("Posted Today", "2026-10-21"),
+    ("posted today", "2026-10-21"),
+    ("Posted Yesterday", "2026-10-20"),
+    ("Posted 1 Day Ago", "2026-10-20"),
+    ("Posted 3 Days Ago", "2026-10-18"),
+    ("Posted 12 days ago", "2026-10-09"),
+    ("Posted 30+ Days Ago", "N/A"),          # no exact count to anchor to
+    ("30+ days ago", "N/A"),
+    ("N/A", "N/A"),
+    ("", "N/A"),
+    (None, "N/A"),
+    ("sometime last spring", "N/A"),         # unparseable: never invent a date
+])
+def test_normalize_date_posted(raw, expected):
+    assert js.normalize_date_posted(raw, REF) == expected
+
+
+def test_normalize_date_posted_crosses_month_boundary():
+    assert js.normalize_date_posted("Posted 3 Days Ago", datetime(2026, 11, 2)) == "2026-10-30"
+
+
+# -- is_current_year ----------------------------------------------------------
+
+@pytest.mark.parametrize("value", ["", "N/A", "**PDNA**", "no year here"])
+def test_is_current_year_keeps_unknown_dates(value):
+    assert js.is_current_year(value) is True
+
+
+def test_is_current_year_current_and_old():
+    year = datetime.now().year
+    assert js.is_current_year(f"{year}-01-15") is True
+    assert js.is_current_year(f"{year - 1}-12-31") is False
+
+
+# -- create_job_id (dedup key) ------------------------------------------------
+
+def test_create_job_id_is_stable_and_normalized():
+    a = js.create_job_id("Junior Software Engineer", "NVIDIA", "Tel Aviv, Israel")
+    b = js.create_job_id("  junior software engineer ", "nvidia", "tel aviv,  israel")
+    assert a == b
+    assert len(a) == 32  # MD5 hex digest
+
+
+def test_create_job_id_differs_when_any_field_differs():
+    base = js.create_job_id("QA Engineer", "Wix", "Tel Aviv")
+    assert js.create_job_id("QA Engineer II", "Wix", "Tel Aviv") != base
+    assert js.create_job_id("QA Engineer", "Monday", "Tel Aviv") != base
+    assert js.create_job_id("QA Engineer", "Wix", "Haifa") != base
+
+
+def test_create_job_id_keeps_hebrew_titles_distinct():
+    # Regression: an ASCII-only strip once collapsed every Hebrew title at the
+    # same company and location into a single ID.
+    a = js.create_job_id("מפתח תוכנה", "Elbit", "Haifa")
+    b = js.create_job_id("מהנדס בדיקות", "Elbit", "Haifa")
+    assert a != b
+
+
+# -- classify_role ------------------------------------------------------------
+
+@pytest.mark.parametrize("title, expected", [
+    ("Software Engineering Intern", js.TAB_STUDENT),
+    ("Student Software Developer", js.TAB_STUDENT),
+    ("סטודנט לפיתוח תוכנה", js.TAB_STUDENT),
+    ("Junior Backend Developer", js.TAB_JUNIOR),
+    ("Graduate Software Engineer", js.TAB_JUNIOR),
+    ("ג'וניור מפתח", js.TAB_JUNIOR),
+    ("Software Engineer", js.TAB_JUNIOR),     # no signal either way: kept
+    ("Senior Software Engineer", None),
+    ("Staff Engineer", None),
+    ("Engineering Manager", None),
+    ("מפתח בכיר", None),
+    ("Senior Intern Mentor", js.TAB_STUDENT), # student signal wins by design
+])
+def test_classify_role(title, expected):
+    assert js.classify_role(title) == expected
+
+
+# -- is_software_role ---------------------------------------------------------
+
+@pytest.mark.parametrize("title", [
+    "Backend Developer", "QA Engineer", "DevOps Engineer", "Embedded Software Engineer",
+    "מפתח תוכנה",
+])
+def test_is_software_role_true(title):
+    assert js.is_software_role(title)
+
+
+@pytest.mark.parametrize("title", ["Marketing Specialist", "Office Administrator", "HR Business Partner"])
+def test_is_software_role_false(title):
+    assert not js.is_software_role(title)
+
+
+# -- is_israeli_location ------------------------------------------------------
+
+@pytest.mark.parametrize("location", [
+    "Tel Aviv, Israel", "Haifa", "Tel-Aviv, IL", "Herzliya, IL", "ישראל", "Rosh HaAyin",
+])
+def test_israeli_locations_accepted(location):
+    assert js.is_israeli_location(location)
+
+
+@pytest.mark.parametrize("location", ["London, UK", "Sao Paulo, Brazil", "Remote", "Austin, TX"])
+def test_foreign_locations_rejected(location):
+    assert not js.is_israeli_location(location)
+
+
+def test_missing_location_depends_on_source():
+    assert not js.is_israeli_location("N/A")                       # strict for JobSpy results
+    assert js.is_israeli_location("N/A", "career.example.co.il")   # curated Israeli page
+    assert js.is_israeli_location("", "example.com")
+
+
+def test_israel_only_domains_skip_location_check():
+    assert js.is_israeli_location("London, UK", "goozali.com")
+
+
+# -- text cleaning ------------------------------------------------------------
+
+@pytest.mark.parametrize("raw, expected", [
+    ("Israel - Tel Aviv", "Tel Aviv"),
+    ("Haifa District, Israel", "Haifa, Israel"),
+    ("Tel Aviv, Israel. Use 'Remote' if remote.", "Tel Aviv, Israel"),  # prompt leakage
+    ("N/A", "N/A"),
+    ("", "N/A"),
+])
+def test_clean_location(raw, expected):
+    assert js.clean_location(raw) == expected
+
+
+def test_clean_field_blanks_prompt_leakage_and_keeps_real_text():
+    assert js.clean_field("N/A if not found") == "N/A"
+    assert js.clean_field("  Build REST services in Python  ") == "Build REST services in Python"
+    assert js.clean_field("") == "N/A"
+
+
+def test_clean_text_unescapes_and_collapses_whitespace():
+    assert js.clean_text("A&amp;B   <!-- hidden -->  C\n\nD") == "A&B C D"
+
+
+# -- company names from URLs --------------------------------------------------
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://www.nvidia.com/careers", "NVIDIA"),
+    ("https://careers.checkpoint.com/", "Check Point"),
+    ("https://www.comeet.com/jobs/blockaid/AB.123", "Blockaid"),
+    ("https://boards.greenhouse.io/acme-labs/jobs/1", "Acme Labs"),
+    ("https://jobs.unknowncorp.com/openings", "Unknowncorp"),
+])
+def test_extract_company_from_url(url, expected):
+    assert js.extract_company_from_url(url) == expected
+
+
+# -- cloudflare detection -----------------------------------------------------
+
+def test_cloudflare_page_needs_two_markers():
+    assert js.is_cloudflare_page("Just a moment... checking your browser")
+    assert not js.is_cloudflare_page("Just a moment of your time, please")
+
+
+# -- chunking for the LLM -----------------------------------------------------
+
+def test_split_content_short_text_is_one_chunk():
+    assert js._split_content("short page") == ["short page"]
+
+
+def test_split_content_overlaps_and_respects_limits():
+    text = ("word " * 10000).strip()  # ~50k chars, longer than MAX_CHUNKS can cover
+    chunks = js._split_content(text)
+    assert len(chunks) == js.MAX_CHUNKS
+    assert all(len(c) <= js.CHUNK_SIZE for c in chunks)
+    # consecutive chunks share the overlap region
+    assert chunks[0][-50:] in chunks[1]
+
+
+# -- AI response parsing ------------------------------------------------------
+
+def test_parse_ai_response_valid_fenced_and_trailing_comma():
+    raw = '```json\n{"jobs": [{"title": "QA Engineer",},]}\n```'
+    assert js._parse_ai_response(raw, LOG) == [{"title": "QA Engineer"}]
+
+
+def test_parse_ai_response_distinguishes_empty_from_truncated():
+    assert js._parse_ai_response('{"jobs": []}', LOG) == []     # valid, nothing found
+    # Cut off after the first job finished: malformed JSON -> None, which makes
+    # _call_ollama_once retry with a larger num_predict.
+    truncated = '{"jobs": [{"title": "QA Engineer", "location": "Haifa"}, {"title": "Dev'
+    assert js._parse_ai_response(truncated, LOG) is None
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "Known gap: a response truncated before its first '}' is reported as 'no JSON' "
+    "(returns []), so it is not retried with a larger token budget."))
+def test_parse_ai_response_truncated_before_first_object_is_retried():
+    assert js._parse_ai_response('{"jobs": [{"title": "QA Engin', LOG) is None
+
+
+# -- filter_jobs: the whole filtering pipeline --------------------------------
+
+def _job(**overrides):
+    job = {
+        "title": "Junior Software Engineer",
+        "company": "Acme",
+        "location": "Tel Aviv, Israel",
+        "description": "Build services.",
+        "qualifications": "Python",
+        "date_posted": "Posted Today",
+        "url": "https://acme.example/jobs/1",
+    }
+    job.update(overrides)
+    return job
+
+
+def test_filter_jobs_routes_and_rejects():
+    jobs = [
+        _job(),                                                         # kept -> junior
+        _job(title="Software Engineering Intern", url="https://acme.example/jobs/2"),  # kept -> student
+        _job(title="Senior Software Engineer"),                          # senior: rejected
+        _job(title="Office Administrator"),                              # not software: rejected
+        _job(title="Backend Developer", location="Austin, TX"),         # non-Israel: rejected
+        _job(title="Data Engineer", date_posted="2019-03-01"),          # old: rejected
+    ]
+    result = js.filter_jobs(jobs, set(), LOG)
+    assert [j["title"] for j in result[js.TAB_JUNIOR]] == ["Junior Software Engineer"]
+    assert [j["title"] for j in result[js.TAB_STUDENT]] == ["Software Engineering Intern"]
+
+
+def test_filter_jobs_resolves_relative_dates_and_stamps_date_added():
+    today = datetime.now().strftime("%Y-%m-%d")
+    kept = js.filter_jobs([_job(date_posted="Posted Today")], set(), LOG)[js.TAB_JUNIOR][0]
+    assert kept["date_posted"] == today
+    assert kept["date_added"] == today
+
+
+def test_filter_jobs_deduplicates_against_existing_ids_and_within_a_batch():
+    existing = {js.create_job_id("Junior Software Engineer", "Acme", "Tel Aviv, Israel")}
+    assert js.filter_jobs([_job()], existing, LOG) == {js.TAB_STUDENT: [], js.TAB_JUNIOR: []}
+
+    batch = [_job(), _job(url="https://acme.example/jobs/other")]   # same title+company+location
+    kept = js.filter_jobs(batch, set(), LOG)[js.TAB_JUNIOR]
+    assert len(kept) == 1
+
+
+def test_filter_jobs_drops_hollow_entries_without_a_direct_url():
+    hollow = _job(description="N/A", qualifications="N/A", url="")
+    assert js.filter_jobs([hollow], set(), LOG)[js.TAB_JUNIOR] == []

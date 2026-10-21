@@ -11,3 +11,5 @@ chrome/chromedriver-win64/
 company_urls.txt
 
 
+.pytest_cache/
+run_hidden.vbs
