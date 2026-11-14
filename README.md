@@ -104,4 +104,4 @@ One test is marked `xfail` on purpose: a model response truncated before its fir
 - JobSpy is limited to Indeed and LinkedIn; other boards it supports were either behind authentication or returned nothing useful for Israel.
 
 ## Development notes
-Some later features and bug fixes were developed with [Claude Code](https://claude.com/claude-code); commits it co-authored carry a `Co-Authored-By` trailer in the git history.
+Built and maintained by Shay Liberman. Some later features and bug fixes were developed with [Claude Code](https://claude.com/claude-code); commits it co-authored carry a `Co-Authored-By` trailer in the git history.
