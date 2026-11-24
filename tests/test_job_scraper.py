@@ -208,11 +208,41 @@ def test_parse_ai_response_distinguishes_empty_from_truncated():
     assert js._parse_ai_response(truncated, LOG) is None
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Known gap: a response truncated before its first '}' is reported as 'no JSON' "
-    "(returns []), so it is not retried with a larger token budget."))
 def test_parse_ai_response_truncated_before_first_object_is_retried():
     assert js._parse_ai_response('{"jobs": [{"title": "QA Engin', LOG) is None
+    assert js._parse_ai_response("Sorry, no jobs here.", LOG) == []   # no JSON at all
+
+
+def test_salvage_keeps_only_jobs_written_in_full():
+    cut = '```json\n{"jobs": [{"title": "A", "url": "u1",}, {"title": "B"},\n {"title": "C", "loc'
+    assert js._salvage_complete_jobs(cut) == [{"title": "A", "url": "u1"}, {"title": "B"}]
+    assert js._salvage_complete_jobs('{"jobs": [{"title": "A') == []
+    assert js._salvage_complete_jobs("no json") == []
+
+
+class _FakeResponse:
+    status_code = 200
+
+    def __init__(self, text):
+        self._text = text
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {"response": self._text}
+
+
+def test_call_ollama_retries_larger_then_keeps_complete_jobs(monkeypatch):
+    budgets = []
+
+    def fake_post(url, json=None, timeout=None):
+        budgets.append(json["options"]["num_predict"])
+        return _FakeResponse('{"jobs": [{"title": "A"}, {"title": "B", "loc')
+
+    monkeypatch.setattr(js.requests, "post", fake_post)
+    assert js._call_ollama_once("page text", "Acme", "https://acme.example", LOG) == [{"title": "A"}]
+    assert budgets == [2048, 4096]
 
 
 # -- filter_jobs: the whole filtering pipeline --------------------------------

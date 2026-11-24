@@ -34,7 +34,7 @@ A DNS pre-check skips hosts that no longer resolve, and LinkedIn career pages ar
 ### LLM extraction
 - The prompt asks for strict JSON (`{"jobs": [...]}`) and forbids inventing jobs.
 - Long pages are split into overlapping chunks (8000 characters, 400 overlap, at most 4 chunks) because a 7B model extracts poorly from very long input. Results are merged and deduplicated by title and URL.
-- If the JSON comes back truncated, the call is retried with a larger token budget (`num_predict` 2048 to 4096). If the server rejects `format=json`, it retries without it. Markdown fences and trailing commas, both common LLM mistakes, are stripped before parsing.
+- If the JSON comes back truncated, the call is retried with a larger token budget (`num_predict` 2048 to 4096). If it is still cut off, the jobs written out in full before the cut are kept instead of discarding the whole chunk. If the server rejects `format=json`, it retries without it. Markdown fences and trailing commas, both common LLM mistakes, are stripped before parsing.
 - Prompt text that leaks into a field (for example "N/A if not found") is detected and blanked.
 
 ### Filtering and deduplication
@@ -93,9 +93,7 @@ pip install -r requirements-dev.txt
 pytest tests
 ```
 
-The suite covers the pure logic offline: date normalization, the dedup key (including a Hebrew-title regression), role and location classification, text cleaning, company-name extraction, chunking, AI-response parsing, and the whole `filter_jobs` pipeline. Scraping, Ollama and Sheets need live services and are not unit-tested; their health shows up in the debug report instead.
-
-One test is marked `xfail` on purpose: a model response truncated before its first `}` is treated as "no JSON" and not retried. It is a known gap, kept visible rather than hidden.
+The suite covers the pure logic offline: date normalization, the dedup key (including a Hebrew-title regression), role and location classification, text cleaning, company-name extraction, chunking, AI-response parsing (including the truncation retry and salvage, against a faked Ollama response), and the whole `filter_jobs` pipeline. Scraping, the live Ollama server and Sheets need live services and are not unit-tested; their health shows up in the debug report instead.
 
 ## Limitations
 - Windows-oriented: pinned `win64` Chrome binaries, `taskkill` cleanup, and the fullscreen check use Windows APIs.

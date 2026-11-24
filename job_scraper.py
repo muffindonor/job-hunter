@@ -1158,6 +1158,10 @@ def _call_ollama_once(content: str, company: str, url: str, log: logging.Logger)
                     log.warning("[ai] JSON truncated -- retrying with num_predict=4096")
                     num_predict = 4096
                     continue
+                salvaged = _salvage_complete_jobs(raw)
+                if salvaged:
+                    log.warning("[ai] Answer cut off even at 4096 tokens -- kept %d complete jobs", len(salvaged))
+                    return salvaged
                 log.error("[ai] JSON parse failed even at 4096 tokens -- skipping")
                 return []
             return result
@@ -1189,9 +1193,12 @@ def _parse_ai_response(raw: str, log: logging.Logger) -> list:
 
     start = raw.find("{")
     end   = raw.rfind("}") + 1
-    if start == -1 or end <= start:
+    if start == -1:
         log.warning("[ai] No JSON found in response")
         return []
+    if end <= start:
+        log.warning("[ai] JSON cut off before its first object closed")
+        return None
     try:
         data = json.loads(raw[start:end])
         jobs = data.get("jobs", [])
@@ -1201,6 +1208,30 @@ def _parse_ai_response(raw: str, log: logging.Logger) -> list:
     except json.JSONDecodeError as e:
         log.warning("[ai] JSON parse error: %s", e)
         return None  # None = truncated/malformed; [] = valid empty list
+
+
+def _salvage_complete_jobs(raw: str) -> list:
+    """Return the jobs that were written out in full before an answer was cut off,
+    so a page with too many listings for the token budget still yields most of them."""
+    raw = re.sub(r"^```(?:json)?\s*", "", raw.strip())
+    raw = re.sub(r",\s*([}\]])", r"\1", raw)
+    m = re.search(r'"jobs"\s*:\s*\[', raw)
+    if not m:
+        return []
+    decoder = json.JSONDecoder()
+    jobs, pos = [], m.end()
+    while True:
+        while pos < len(raw) and raw[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= len(raw) or raw[pos] != "{":
+            break
+        try:
+            obj, pos = decoder.raw_decode(raw, pos)
+        except json.JSONDecodeError:
+            break  # the cut-off object
+        if isinstance(obj, dict):
+            jobs.append(obj)
+    return jobs
 
 
 # =============================================================================
