@@ -34,6 +34,8 @@ import requests
 import gspread
 from bs4 import BeautifulSoup, Comment
 
+import job_feeds
+
 # -- Optional Selenium --------------------------------------------------------
 try:
     from selenium import webdriver
@@ -123,11 +125,17 @@ def write_debug_report(
       NO_JOBS  -- scraped OK, AI found no jobs
       FILTERED -- AI found jobs but all were filtered (senior/non-IL/duplicate/hollow)
       SAVED    -- at least one job written to the sheet
+      SKIPPED  -- not reached: the run ended at its time limit
+    An optional "via" ("feed" or "ai") says how the jobs were read.
     """
     failed   = [r for r in url_results if r["status"] == "FAILED"]
     no_jobs  = [r for r in url_results if r["status"] == "NO_JOBS"]
     filtered = [r for r in url_results if r["status"] == "FILTERED"]
     saved    = [r for r in url_results if r["status"] == "SAVED"]
+    skipped  = [r for r in url_results if r["status"] == "SKIPPED"]
+
+    def tag(r):
+        return " [feed]" if r.get("via") == "feed" else ""
 
     lines = []
     sep  = "=" * 70
@@ -153,9 +161,18 @@ def write_debug_report(
         f"  {'FILTERED':<10} {len(filtered):>3}  -- scraped OK, all jobs rejected (senior/non-IL/duplicate)",
         f"  {'NO_JOBS':<10} {len(no_jobs):>3}  -- scraped OK, AI found nothing",
         f"  {'FAILED':<10} {len(failed):>3}  -- could not scrape (blocked/broken URL)",
+        f"  {'SKIPPED':<10} {len(skipped):>3}  -- not reached, run ended at its time limit",
+        f"  {'VIA FEED':<10} {sum(r.get('via') == 'feed' for r in url_results):>3}  -- read from a hiring platform's data, no AI",
         sep2,
         "",
     ]
+
+    if skipped:
+        lines.append("  >> SKIPPED URLs  (the run ended before reaching these; next run covers them)")
+        lines.append(sep2)
+        for r in skipped:
+            lines.append(f"  {r['url']}")
+        lines.append("")
 
     if failed:
         lines.append("  !! FAILED URLs  (check / update these in company_urls.txt)")
@@ -169,7 +186,7 @@ def write_debug_report(
         lines.append("     Possible reasons: only senior roles, non-Israel, duplicates.")
         lines.append(sep2)
         for r in filtered:
-            lines.append(f"  {r['url']}  [{r['jobs_found']} raw job(s) found, 0 kept]")
+            lines.append(f"  {r['url']}  [{r['jobs_found']} raw job(s) found, 0 kept]{tag(r)}")
         lines.append("")
 
     if no_jobs:
@@ -186,7 +203,7 @@ def write_debug_report(
         lines.append(sep2)
         for r in saved:
             s = r["jobs_saved"]
-            lines.append(f"  {r['url']}  [{s} job(s) saved]")
+            lines.append(f"  {r['url']}  [{s} job(s) saved]{tag(r)}")
         lines.append("")
 
     lines += [
@@ -249,9 +266,23 @@ CLOUDFLARE_MARKERS = [
 # LinkedIn blocks headless scrapers categorically - skip silently
 BLOCKED_DOMAINS = ["linkedin.com"]
 
+# Company-specific settings live in local_config.json (git-ignored; see
+# local_config.example.json), so the public code names no target companies.
+LOCAL_CONFIG_PATH = Path(__file__).parent / "local_config.json"
+
+
+def load_local_config(path: Path = LOCAL_CONFIG_PATH) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+LOCAL_CONFIG = load_local_config()
+
 # Domains whose raw HTML is a JS shell -- job content is injected after load.
 # These skip straight to Selenium, bypassing the requests tier entirely.
-JS_RENDERED_DOMAINS = [
+JS_RENDERED_DOMAINS = LOCAL_CONFIG.get("js_rendered_domains", []) + [
     "myworkdayjobs.com",    # Workday (NVIDIA, Broadcom, Cadence, etc.)
     "phenompeople.com",     # Phenom CMS (MSD/Merck career sites)
     "greenhouse.io",        # Greenhouse ATS
@@ -264,8 +295,6 @@ JS_RENDERED_DOMAINS = [
     "successfactors.com",   # SAP SuccessFactors
     "eightfold.ai",         # Eightfold AI (AmEx, etc.)
     "comeet.com",           # Comeet (common in Israeli companies)
-    "career.rafael.co.il",  # Rafael career site (JS-rendered)
-    "jobs.careers.microsoft.com",  # Microsoft careers SPA (JS-rendered)
 ]
 
 # Sheet tab names
@@ -324,11 +353,7 @@ ISRAELI_CITIES = {
 # Jobs from these sources skip the location check -- the AI often returns N/A
 # for location when it isn't displayed inline on the listing page, but for
 # these domains we know every posting is Israeli by definition.
-ISRAEL_ONLY_DOMAINS = {
-    "goozali.com",
-    "devjobs.co.il",
-    "nortech-platform.com",
-}
+ISRAEL_ONLY_DOMAINS = set(LOCAL_CONFIG.get("israel_only_domains", []))
 
 # Keywords that classify a role as student/intern
 STUDENT_KEYWORDS = re.compile(
@@ -454,32 +479,9 @@ def extract_company_from_url(url: str) -> str:
             if candidate:
                 return re.sub(r"[-_]", " ", candidate).title()
 
-        # --- Known company mappings ---
+        # --- Display names for domains, from local_config.json ("company_names") ---
         name = bare.split(".")[0]
-        known = {
-            "microsoft": "Microsoft", "google": "Google", "nvidia": "NVIDIA",
-            "apple": "Apple", "intel": "Intel", "amazon": "Amazon",
-            "checkpoint": "Check Point", "wix": "Wix", "monday": "monday.com",
-            "sentinelone": "SentinelOne", "mobileye": "Mobileye",
-            "paloaltonetworks": "Palo Alto Networks", "appsflyer": "AppsFlyer",
-            "akamai": "Akamai", "cadence": "Cadence", "qualcomm": "Qualcomm",
-            "broadcom": "Broadcom", "ibm": "IBM", "philips": "Philips",
-            "dell": "Dell", "cisco": "Cisco", "meta": "Meta", "sap": "SAP",
-            "oracle": "Oracle", "hp": "HP", "hpe": "HPE", "amd": "AMD",
-            "mobileye": "Mobileye", "radcom": "RADCOM", "radware": "Radware",
-            "netsuite": "NetSuite", "nice": "NICE", "amdocs": "Amdocs",
-            "harmonicinc": "Harmonic", "cato": "Cato Networks",
-            "lightricks": "Lightricks", "snyk": "Snyk", "unity": "Unity",
-            "wiz": "Wiz", "hibob": "HiBob", "etoro": "eToro",
-            "buildots": "Buildots", "lightrun": "Lightrun", "zafran": "Zafran",
-            "ivix": "IVIX", "dragonflydb": "DragonflyDB", "ai21": "AI21 Labs",
-            "verbit": "Verbit", "ngsoft": "NGSoft", "elspec": "Elspec",
-            "vastdata": "VAST Data", "codevalue": "CodeValue",
-            "sentinelone": "SentinelOne", "geberit": "Geberit",
-            "edwards": "Edwards", "gehealthcare": "GE HealthCare",
-            "odysight": "Odysight", "polytex": "Polytex Technologies",
-        }
-        return known.get(name, name.title())
+        return LOCAL_CONFIG.get("company_names", {}).get(name, name.title())
     except Exception:
         return "Unknown"
 
@@ -511,6 +513,11 @@ def is_israeli_location(location: str, source_domain: str = "") -> bool:
     if loc.endswith(", il") or loc.endswith(" il"):
         return True
     return any(city in loc for city in ISRAELI_CITIES)
+
+
+def title_can_pass(title: str) -> bool:
+    """Cheap title-only check, so feeds skip fetching full postings that filter_jobs would reject."""
+    return is_software_role(title) and classify_role(title) is not None
 
 
 def classify_role(title: str) -> str | None:
@@ -719,14 +726,22 @@ def _is_shell_page(text: str) -> bool:
 
 
 def scrape_with_requests(url: str, log: logging.Logger):
-    """Fast path. Returns (text, soup, hint) or (None, None, hint)."""
-    session = requests.Session()
-    session.headers.update(HEADERS)
+    """Fast path: one HTTP request with a Chrome-like handshake (curl_cffi when
+    installed). Returns (text, soup, hint) or (None, None, hint)."""
     for attempt in range(2):
         try:
-            resp = session.get(url, timeout=20)
-            resp.raise_for_status()
-            if resp.encoding and resp.encoding.lower() in ("latin-1", "iso-8859-1"):
+            resp = job_feeds.http_get(url, timeout=20)
+            code = resp.status_code
+            if code in (404, 410):
+                log.warning("[requests] Dead URL (%d) -- skipping all tiers", code)
+                return None, None, "dead"
+            if code in (403, 429):
+                log.warning("[requests] Bot-blocked (%d) -- skipping Selenium, jumping to UC", code)
+                return None, None, "bot"
+            if code >= 400:
+                log.warning("[requests] HTTP %d on attempt %d", code, attempt + 1)
+                continue
+            if (resp.encoding or "").lower() in ("latin-1", "iso-8859-1") and hasattr(resp, "apparent_encoding"):
                 resp.encoding = resp.apparent_encoding
             if is_cloudflare_page(resp.text):
                 log.warning("[requests] Cloudflare detected -- escalating")
@@ -735,17 +750,8 @@ def scrape_with_requests(url: str, log: logging.Logger):
             text = extract_visible_text(soup)
             log.debug("[requests] OK -- %d chars", len(text))
             return text, soup, None
-        except requests.exceptions.HTTPError as e:
-            code = e.response.status_code if e.response is not None else 0
-            if code in (404, 410):
-                log.warning("[requests] Dead URL (%d) -- skipping all tiers", code)
-                return None, None, "dead"
-            if code in (403, 429):
-                log.warning("[requests] Bot-blocked (%d) -- skipping Selenium, jumping to UC", code)
-                return None, None, "bot"
-            log.warning("[requests] HTTP error attempt %d: %s", attempt + 1, e)
-        except requests.exceptions.RequestException as e:
-            log.warning("[requests] Error attempt %d: %s", attempt + 1, e)
+        except Exception as e:
+            log.warning("[requests] Error attempt %d: %s", attempt + 1, str(e)[:150])
             if attempt == 0:
                 time.sleep(1)
     return None, None, None
@@ -1067,6 +1073,19 @@ Rules:
 # Long pages are sent in overlapping chunks rather than one big prompt: a 7B
 # model extracts poorly from very long input, and each chunk keeps the prompt
 # at the size num_ctx=12288 was sized for.
+# Ollama constrains generation to this shape, so field names and types can't
+# drift (the prompt still explains what each field means).
+_JOB_FIELDS = ("title", "location", "description", "qualifications", "date_posted", "url")
+JOB_LIST_SCHEMA = {
+    "type": "object",
+    "properties": {"jobs": {"type": "array", "items": {
+        "type": "object",
+        "properties": {f: {"type": "string"} for f in _JOB_FIELDS},
+        "required": list(_JOB_FIELDS),
+    }}},
+    "required": ["jobs"],
+}
+
 CHUNK_SIZE    = 8000
 CHUNK_OVERLAP = 400    # so a listing straddling a boundary appears whole in one chunk
 MAX_CHUNKS    = 4      # 32k chars per page; caps run time on huge pages
@@ -1135,7 +1154,7 @@ def _call_ollama_once(content: str, company: str, url: str, log: logging.Logger)
                         "num_predict": num_predict, "num_ctx": 12288},
         }
         if use_json_fmt:
-            payload["format"] = "json"
+            payload["format"] = JOB_LIST_SCHEMA
 
         try:
             resp = requests.post(
@@ -1329,8 +1348,11 @@ def _jobspy_call(site: str, search_term: str, google_search_term: str,
         kwargs["country_indeed"] = JOBSPY_CONFIG["country_indeed"]
 
     if site == "linkedin":
-        # Fetch full descriptions -- slower but gives qualifications text
-        kwargs["linkedin_fetch_description"] = True
+        # Fetch full descriptions -- slower but gives qualifications text.
+        # JobSpy 1.2 renamed linkedin_fetch_description to fetch_description.
+        import inspect
+        params = inspect.signature(jobspy_scrape).parameters
+        kwargs["fetch_description" if "fetch_description" in params else "linkedin_fetch_description"] = True
 
     if site == "google":
         # Google ignores search_term and uses only google_search_term
@@ -1375,96 +1397,6 @@ def run_jobspy(log: logging.Logger) -> list:
 
     log.info("[jobspy] Total raw jobs across all sites: %d", len(all_jobs))
     return all_jobs
-
-
-# =============================================================================
-# Elbit Systems direct feed
-# =============================================================================
-# Elbit's careers site renders every job from one public JSON file, and its job
-# cards aren't real links. Reading the file directly gives every job with its
-# full text and a direct per-job URL -- no page scraping or AI extraction.
-
-ELBIT_FEED_URL   = "https://elbitsystemscareer.com/cron/jobs.json"
-ELBIT_JOB_URL    = "https://elbitsystemscareer.com/job/?jid={}"
-ELBIT_AREAS      = {"North", "Haifa", "Center", "Sharon"}
-ELBIT_CATEGORIES = {1, 6}   # the site's "expertise" filter: 1 = engineering, 6 = students
-
-# Pages covered by a direct feed are skipped in the company-URL scrape loop.
-DIRECT_FEED_DOMAINS = {"elbitsystemscareer.com"}
-
-# The site maps city codes to names with a table baked into its JS bundle;
-# copied here (Oct 2026). Codes not listed fall back to the job's area.
-ELBIT_CITIES = {
-    72: "ערד", 85: "אשדוד", 91: "נצרת עלית", 104: "קריית שמונה", 106: "פארק הייטק בר לב",
-    109: "איירפורט סיטי", 134: "באר שבע", 416: "חיפה", 443: "חצרים", 467: "חולון",
-    524: "כרמיאל", 628: "לוד", 770: "מודיעין", 816: "נתניה", 964: "רמת גן",
-    966: "רמת השרון", 975: "רמלה", 992: "רחובות", 1008: "ראש העין", 1050: "שדרות",
-    1137: "תל אביב", 1203: "יבנה", 1227: "יקנעם",
-}
-
-# Heading on its own line ("Requirements", ":Requirements", "דרישות המשרה:"), or inline "Requirements: ..."
-_REQUIREMENTS_HEADING_RE = re.compile(
-    r"^[ :]*(requirements?|(?:required )?qualifications|what we[’']re looking for|what you[’']ll bring"
-    r"|דרישות(?: המשרה| התפקיד)?)[ :]*$"
-    r"|(?:requirements|qualifications|דרישות(?: המשרה| התפקיד)?)\s*:",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-
-def _html_to_text(s: str) -> str:
-    s = html.unescape(s or "")
-    s = re.sub(r"<br\s*/?>|</(div|p|li)>", "\n", s, flags=re.IGNORECASE)
-    s = html.unescape(re.sub(r"<[^>]+>", " ", s))
-    s = re.sub(r"[ \t\xa0]+", " ", s)
-    return re.sub(r"\s*\n\s*", "\n", s).strip()
-
-
-def _elbit_categories(job: dict) -> set:
-    v = job.get("categoryIds") or []
-    if isinstance(v, str):
-        v = re.findall(r"\d+", v)
-    return {int(x) for x in v}
-
-
-def _elbit_location(job: dict) -> str:
-    for p in job.get("extendedProperties") or []:
-        if p.get("PropertyName") == "Cities":
-            for code in re.findall(r"\d+", str(p.get("Value"))):
-                if int(code) in ELBIT_CITIES:
-                    return f"{ELBIT_CITIES[int(code)]}, Israel"
-    return f"{job.get('area') or 'N/A'}, Israel"
-
-
-def elbit_feed_job_to_row(job: dict) -> dict:
-    """Convert one Elbit feed entry to the job-dict format filter_jobs() expects."""
-    text = re.sub(r"^We are looking for\s*\n", "", _html_to_text(job.get("description")), flags=re.IGNORECASE)
-    m = _REQUIREMENTS_HEADING_RE.search(text)
-    description = text[:m.start()] if m else text
-    requirements = _html_to_text(job.get("requirements")) or (text[m.end():].strip() if m else "")
-    return {
-        "title":          str(job.get("jobTitle") or "").strip(),
-        "company":        "Elbit Systems",
-        "location":       _elbit_location(job),
-        "description":    description.strip()[:1000] or "N/A",
-        "qualifications": requirements[:1000] or "N/A",
-        "date_posted":    str(job.get("openDate") or "")[:10] or "N/A",
-        "url":            ELBIT_JOB_URL.format(job["jobId"]),
-    }
-
-
-def fetch_elbit_jobs(log: logging.Logger) -> list:
-    """Return Elbit jobs in the target areas/categories, in filter_jobs() format."""
-    try:
-        resp = requests.get(ELBIT_FEED_URL, headers=HEADERS, timeout=60)
-        resp.raise_for_status()
-        feed = resp.json()
-    except Exception as e:
-        log.error("[elbit] Could not load job feed: %s", e)
-        return []
-    jobs = [elbit_feed_job_to_row(j) for j in feed
-            if j.get("area") in ELBIT_AREAS and _elbit_categories(j) & ELBIT_CATEGORIES]
-    log.info("[elbit] %d of %d feed jobs in target areas/categories", len(jobs), len(feed))
-    return jobs
 
 
 # =============================================================================
@@ -1817,7 +1749,8 @@ def load_urls(urls_file: str, log: logging.Logger) -> list:
 
     urls = []
     for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
+        # " #" starts a trailing comment; a "#" inside a URL (a page anchor) has no space before it
+        line = line.split(" #", 1)[0].strip()
         if line and not line.startswith("#"):
             # Skip obviously non-job URLs
             if "docs.google.com/spreadsheets" in line:
@@ -1862,22 +1795,119 @@ def kill_orphan_chromes(log: logging.Logger) -> None:
         time.sleep(1)  # brief pause to let OS fully release ports/handles
 
 
-GAME_CHECK_INTERVAL = 60  # seconds between checks while paused
+GAME_CHECK_INTERVAL  = 60   # seconds between checks while paused
+RUN_DEADLINE_MINUTES = 110  # Task Scheduler stops the task at 2 h; end cleanly before that
+GAMES_FILE = Path(__file__).parent / "games.txt"   # local, git-ignored; see games.example.txt
+GAME_SCAN_DEPTH = 5
+
+# Executables inside game folders that aren't the game itself.
+_NOT_A_GAME_RE = re.compile(
+    r"^(unins.*|.*setup.*|install.*|.*redist.*|dxsetup|dotnet.*|ue\dprereq.*|.*crash.*|.*report.*"
+    r"|.*launcher.*|.*updater.*|.*update|.*helper.*|.*service.*|easyanticheat.*|cefsharp.*"
+    r"|.*editor.*|.*maped.*|.*config.*|.*benchmark.*|.*client.*|.*server.*|breakpad.*)\.exe$",
+    re.IGNORECASE,
+)
 
 
-def _fullscreen_app_running() -> bool:
-    """True while a fullscreen game/app is in front (the same signal Windows' own
-    "don't disturb while gaming" uses). Needs the task to run in the user's session."""
-    if sys.platform != "win32":
-        return False
+def _registry_value(root, key: str, name: str):
     try:
-        import ctypes
-        state = ctypes.c_int()
-        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
-            return False
-        return state.value in (2, 3)  # QUNS_BUSY (fullscreen app), QUNS_RUNNING_D3D_FULL_SCREEN
-    except Exception:
-        return False
+        import winreg
+        with winreg.OpenKey(root, key) as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except (OSError, ImportError):
+        return None
+
+
+def _store_game_folders() -> list:
+    """Install folders of Steam, GOG and Epic games, read from the stores' own settings."""
+    folders = []
+    try:
+        import winreg
+    except ImportError:
+        return folders
+    steam = _registry_value(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
+    if steam:
+        try:
+            vdf = (Path(steam) / "steamapps" / "libraryfolders.vdf").read_text(encoding="utf-8", errors="ignore")
+            libraries = [p.replace("\\\\", "\\") for p in re.findall(r'"path"\s+"([^"]+)"', vdf)] or [steam]
+        except OSError:
+            libraries = [steam]
+        for lib in libraries:
+            common = Path(lib) / "steamapps" / "common"
+            if common.is_dir():
+                folders += [d for d in common.iterdir() if d.is_dir() and d.name != "Steamworks Shared"]
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\GOG.com\Games") as k:
+            for i in range(winreg.QueryInfoKey(k)[0]):
+                path = _registry_value(winreg.HKEY_LOCAL_MACHINE,
+                                       rf"SOFTWARE\WOW6432Node\GOG.com\Games\{winreg.EnumKey(k, i)}", "path")
+                if path:
+                    folders.append(Path(path))
+    except OSError:
+        pass
+    for manifest in Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests").glob("*.item"):
+        try:
+            location = json.loads(manifest.read_text(encoding="utf-8")).get("InstallLocation")
+            if location:
+                folders.append(Path(location))
+        except (OSError, ValueError):
+            pass
+    return folders
+
+
+def read_games_file(path: Path = GAMES_FILE) -> tuple:
+    """games.txt: one entry per line, '#' comments. A name ending in .exe is a game
+    executable; anything else is a folder whose .exe files count as games."""
+    exes, folders = set(), []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return exes, folders
+    for line in lines:
+        entry = line.split("#", 1)[0].strip()
+        if entry.lower().endswith(".exe"):
+            exes.add(entry.lower())
+        elif entry:
+            folders.append(Path(entry))
+    return exes, folders
+
+
+def scan_game_executables(folders: list, depth: int = GAME_SCAN_DEPTH) -> set:
+    found = set()
+    for folder in folders:
+        base_depth = len(Path(folder).parts)
+        for root, dirs, files in os.walk(folder):
+            if len(Path(root).parts) - base_depth >= depth:
+                dirs.clear()
+            found.update(f.lower() for f in files
+                         if f.lower().endswith(".exe") and not _NOT_A_GAME_RE.match(f))
+    return found
+
+
+_game_exes_cache = None
+
+
+def game_executables() -> set:
+    """Executable names that mean "a game is running". Built once per run, kept only in memory."""
+    global _game_exes_cache
+    if _game_exes_cache is None:
+        exes, folders = read_games_file()
+        _game_exes_cache = exes | scan_game_executables(_store_game_folders() + folders)
+    return _game_exes_cache
+
+
+def running_process_names() -> set:
+    if sys.platform != "win32":
+        return set()
+    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=30).stdout
+    return {line.split('","', 1)[0].strip('"').lower() for line in out.splitlines() if line.startswith('"')}
+
+
+def running_game(games: set = None, processes: set = None):
+    """Name of a running game executable, or None."""
+    games = game_executables() if games is None else games
+    processes = running_process_names() if processes is None else processes
+    return next(iter(sorted(games & processes)), None)
 
 
 def _unload_ollama_model(log: logging.Logger) -> None:
@@ -1889,18 +1919,23 @@ def _unload_ollama_model(log: logging.Logger) -> None:
         log.debug("[pause] Could not unload model: %s", e)
 
 
-def wait_while_gaming(log: logging.Logger, before_pause=None) -> None:
-    """Block while a fullscreen game is running, with the GPU freed."""
-    if not _fullscreen_app_running():
-        return
-    log.info("[pause] Fullscreen game/app detected -- pausing until it closes")
+def wait_while_gaming(log: logging.Logger, before_pause=None, deadline: datetime = None) -> bool:
+    """Block while a game is running, with the GPU freed. Returns False if the run's
+    deadline passes first, so the caller can end the run cleanly."""
+    if running_game() is None:
+        return True
+    log.info("[pause] A game is running -- pausing until it closes")  # game not named: logs stay generic
     if before_pause:
         before_pause()
     _unload_ollama_model(log)
     paused_at = time.time()
-    while _fullscreen_app_running():
+    while running_game() is not None:
+        if deadline is not None and datetime.now() >= deadline:
+            log.info("[pause] Game still running at the run's time limit -- ending this run")
+            return False
         time.sleep(GAME_CHECK_INTERVAL)
     log.info("[pause] Resuming after %d min", (time.time() - paused_at) // 60)
+    return True
 
 
 def main():
@@ -1915,6 +1950,7 @@ def main():
     parser.add_argument("--no-jobspy", action="store_true",
                         help="Skip Indeed/JobSpy search (run company URLs only)")
     args = parser.parse_args()
+    deadline = datetime.now() + timedelta(minutes=RUN_DEADLINE_MINUTES)
 
     log = setup_logging(args.debug)
 
@@ -1992,24 +2028,26 @@ def main():
     else:
         log.info("[jobspy] Skipped (--no-jobspy)")
 
-    # -- 5b. Elbit Systems direct feed -----------------------------------------
+    # -- 5b. JSON job feeds configured in local_config.json ----------------------
 
-    elbit_jobs = fetch_elbit_jobs(log)
-    if elbit_jobs:
-        elbit_categorized = filter_jobs(elbit_jobs, existing_ids, log, source_url=ELBIT_FEED_URL)
-        n_saved = len(elbit_categorized[TAB_STUDENT]) + len(elbit_categorized[TAB_JUNIOR])
-        log.info("[elbit] Kept after filtering: %d student, %d junior",
-                 len(elbit_categorized[TAB_STUDENT]), len(elbit_categorized[TAB_JUNIOR]))
-        all_new[TAB_STUDENT].extend(elbit_categorized[TAB_STUDENT])
-        all_new[TAB_JUNIOR].extend(elbit_categorized[TAB_JUNIOR])
-        url_results.append({
-            "url":        "Elbit Systems job feed",
-            "status":     "SAVED" if n_saved > 0 else "FILTERED",
-            "jobs_found": len(elbit_jobs),
-            "jobs_saved": n_saved,
-        })
+    json_feeds = LOCAL_CONFIG.get("json_feeds", [])
+    for cfg in json_feeds:
+        label = f"{cfg.get('company', 'JSON')} job feed"
+        try:
+            feed_jobs = job_feeds.json_feed_jobs(cfg, log)
+        except Exception as e:
+            log.error("[feed] %s: could not load: %s", label, e)
+            url_results.append({"url": label, "status": "FAILED", "jobs_found": 0, "jobs_saved": 0})
+            continue
+        categorized = filter_jobs(feed_jobs, existing_ids, log, source_url=cfg["feed_url"])
+        n_saved = len(categorized[TAB_STUDENT]) + len(categorized[TAB_JUNIOR])
+        all_new[TAB_STUDENT].extend(categorized[TAB_STUDENT])
+        all_new[TAB_JUNIOR].extend(categorized[TAB_JUNIOR])
+        url_results.append({"url": label, "status": "SAVED" if n_saved else "FILTERED",
+                            "jobs_found": len(feed_jobs), "jobs_saved": n_saved, "via": "feed"})
 
-    feed_covered = [u for u in urls if urlparse(u).netloc.lower().removeprefix("www.") in DIRECT_FEED_DOMAINS]
+    feed_domains = {cfg.get("page_domain") for cfg in json_feeds}
+    feed_covered = [u for u in urls if urlparse(u).netloc.lower().removeprefix("www.") in feed_domains]
     if feed_covered:
         log.info("[urls] Skipping %d URL(s) covered by a direct feed: %s", len(feed_covered), ", ".join(feed_covered))
         urls = [u for u in urls if u not in feed_covered]
@@ -2035,7 +2073,12 @@ def main():
             saved_upto[tab] = len(all_new[tab])
 
     for i, url in enumerate(urls, 1):
-        wait_while_gaming(log, before_pause=save_pending)
+        if datetime.now() >= deadline or not wait_while_gaming(log, save_pending, deadline):
+            remaining = urls[i - 1:]
+            log.warning("[deadline] Ending the run before Task Scheduler's time limit -- %d URL(s) not reached",
+                        len(remaining))
+            url_results += [{"url": u, "status": "SKIPPED", "jobs_found": 0, "jobs_saved": 0} for u in remaining]
+            break
         if not _dns_ok(url):
             log.warning("[dns] Cannot resolve host -- skipping: %s", urlparse(url).netloc)
             url_results.append({"url": url, "status": "FAILED", "jobs_found": 0, "jobs_saved": 0})
@@ -2044,19 +2087,23 @@ def main():
         log.info("[%d/%d] %s", i, len(urls), domain)
 
         try:
-            text, soup = scrape_page(url, log)
-            if not text:
-                log.warning("  Could not scrape -- skipping")
-                failed_urls.append(url)
-                url_results.append({"url": url, "status": "FAILED", "jobs_found": 0, "jobs_saved": 0})
-                continue
-
             company = extract_company_from_url(url)
-            raw_jobs = call_ollama(text, company, url, log)
+            # Hiring-platform data first; scrape the page and ask the AI only if there is none.
+            raw_jobs = job_feeds.fetch_feed_jobs(url, log, title_ok=title_can_pass)
+            via = "feed"
+            if raw_jobs is None:
+                via = "ai"
+                text, soup = scrape_page(url, log)
+                if not text:
+                    log.warning("  Could not scrape -- skipping")
+                    failed_urls.append(url)
+                    url_results.append({"url": url, "status": "FAILED", "jobs_found": 0, "jobs_saved": 0})
+                    continue
+                raw_jobs = call_ollama(text, company, url, log)
 
             if not raw_jobs:
                 log.info("  No jobs extracted from this page")
-                url_results.append({"url": url, "status": "NO_JOBS", "jobs_found": 0, "jobs_saved": 0})
+                url_results.append({"url": url, "status": "NO_JOBS", "jobs_found": 0, "jobs_saved": 0, "via": via})
             else:
                 # Inject company name into each job before filtering
                 for job in raw_jobs:
@@ -2071,10 +2118,8 @@ def main():
                 all_new[TAB_STUDENT].extend(categorized[TAB_STUDENT])
                 all_new[TAB_JUNIOR].extend(categorized[TAB_JUNIOR])
 
-                if n_saved > 0:
-                    url_results.append({"url": url, "status": "SAVED",    "jobs_found": len(raw_jobs), "jobs_saved": n_saved})
-                else:
-                    url_results.append({"url": url, "status": "FILTERED", "jobs_found": len(raw_jobs), "jobs_saved": 0})
+                url_results.append({"url": url, "status": "SAVED" if n_saved else "FILTERED",
+                                    "jobs_found": len(raw_jobs), "jobs_saved": n_saved, "via": via})
 
         except Exception as e:
             log.error("  Unexpected error: %s", e)
@@ -2104,6 +2149,9 @@ def main():
         print(f"  JobSpy:          {jobspy_result['jobs_saved']} saved "
               f"({jobspy_result['jobs_found']} raw)")
     print(f"  URLs scraped:   {len(urls) - len(failed_urls)}/{len(urls)}")
+    skipped = sum(r["status"] == "SKIPPED" for r in url_results)
+    if skipped:
+        print(f"  Not reached:    {skipped} URL(s) -- run ended at its time limit")
     print(f"  New jobs saved: {total} ({len(all_new[TAB_STUDENT])} student, {len(all_new[TAB_JUNIOR])} junior)")
     if failed_urls:
         print(f"  Failed URLs:    {len(failed_urls)}")

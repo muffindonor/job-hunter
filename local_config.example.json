@@ -1,0 +1,19 @@
+{
+  "_comment": "Copy to local_config.json (git-ignored) and fill in your own companies. Every key is optional.",
+  "israel_only_domains": ["israeli-job-board.example"],
+  "js_rendered_domains": ["careers.example-company.com"],
+  "company_names": {
+    "examplecorp": "ExampleCorp Ltd"
+  },
+  "json_feeds": [
+    {
+      "company": "Example Company",
+      "feed_url": "https://careers.example-company.com/jobs.json",
+      "job_url": "https://careers.example-company.com/job/?id={jobId}",
+      "page_domain": "careers.example-company.com",
+      "areas": ["North", "Center"],
+      "categories": [1],
+      "city_codes": {"100": "Haifa"}
+    }
+  ]
+}

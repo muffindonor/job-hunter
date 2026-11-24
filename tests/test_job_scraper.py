@@ -55,24 +55,24 @@ def test_is_current_year_current_and_old():
 # -- create_job_id (dedup key) ------------------------------------------------
 
 def test_create_job_id_is_stable_and_normalized():
-    a = js.create_job_id("Junior Software Engineer", "NVIDIA", "Tel Aviv, Israel")
-    b = js.create_job_id("  junior software engineer ", "nvidia", "tel aviv,  israel")
+    a = js.create_job_id("Junior Software Engineer", "Initech", "Tel Aviv, Israel")
+    b = js.create_job_id("  junior software engineer ", "initech", "tel aviv,  israel")
     assert a == b
     assert len(a) == 32  # MD5 hex digest
 
 
 def test_create_job_id_differs_when_any_field_differs():
-    base = js.create_job_id("QA Engineer", "Wix", "Tel Aviv")
-    assert js.create_job_id("QA Engineer II", "Wix", "Tel Aviv") != base
-    assert js.create_job_id("QA Engineer", "Monday", "Tel Aviv") != base
-    assert js.create_job_id("QA Engineer", "Wix", "Haifa") != base
+    base = js.create_job_id("QA Engineer", "Acme", "Tel Aviv")
+    assert js.create_job_id("QA Engineer II", "Acme", "Tel Aviv") != base
+    assert js.create_job_id("QA Engineer", "Globex", "Tel Aviv") != base
+    assert js.create_job_id("QA Engineer", "Acme", "Haifa") != base
 
 
 def test_create_job_id_keeps_hebrew_titles_distinct():
     # Regression: an ASCII-only strip once collapsed every Hebrew title at the
     # same company and location into a single ID.
-    a = js.create_job_id("מפתח תוכנה", "Elbit", "Haifa")
-    b = js.create_job_id("מהנדס בדיקות", "Elbit", "Haifa")
+    a = js.create_job_id("מפתח תוכנה", "Acme", "Haifa")
+    b = js.create_job_id("מהנדס בדיקות", "Acme", "Haifa")
     assert a != b
 
 
@@ -131,8 +131,10 @@ def test_missing_location_depends_on_source():
     assert js.is_israeli_location("", "example.com")
 
 
-def test_israel_only_domains_skip_location_check():
-    assert js.is_israeli_location("London, UK", "goozali.com")
+def test_israel_only_domains_skip_location_check(monkeypatch):
+    monkeypatch.setattr(js, "ISRAEL_ONLY_DOMAINS", {"israeli-board.example"})
+    assert js.is_israeli_location("London, UK", "israeli-board.example")
+    assert not js.is_israeli_location("London, UK", "other-site.example")
 
 
 # -- text cleaning ------------------------------------------------------------
@@ -161,13 +163,14 @@ def test_clean_text_unescapes_and_collapses_whitespace():
 # -- company names from URLs --------------------------------------------------
 
 @pytest.mark.parametrize("url, expected", [
-    ("https://www.nvidia.com/careers", "NVIDIA"),
-    ("https://careers.checkpoint.com/", "Check Point"),
-    ("https://www.comeet.com/jobs/blockaid/AB.123", "Blockaid"),
+    ("https://www.initech.example/careers", "Initech Corp"),       # display name from local config
+    ("https://careers.globex.example/", "Globex"),
+    ("https://www.comeet.com/jobs/hooli/AB.123", "Hooli"),
     ("https://boards.greenhouse.io/acme-labs/jobs/1", "Acme Labs"),
     ("https://jobs.unknowncorp.com/openings", "Unknowncorp"),
 ])
-def test_extract_company_from_url(url, expected):
+def test_extract_company_from_url(url, expected, monkeypatch):
+    monkeypatch.setattr(js, "LOCAL_CONFIG", {"company_names": {"initech": "Initech Corp"}})
     assert js.extract_company_from_url(url) == expected
 
 

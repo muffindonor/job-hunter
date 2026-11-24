@@ -1,38 +1,53 @@
 # Job Board Scraper
 
-An unattended Python pipeline that collects junior and student software jobs in Israel from ~90 company career pages, extracts structured fields with a local LLM, filters and deduplicates them, and writes them to Google Sheets, newest first.
+An unattended Python pipeline that collects junior and student software jobs in Israel from ~100 company career pages, reads hiring platforms' own job data where it can and extracts the rest with a local LLM, filters and deduplicates them, and writes them to Google Sheets, newest first.
 
 ```
- company_urls.txt ─┐
- JobSpy (Indeed,   ├─► scrape (3 tiers) ─► Ollama LLM ─► filter ─► dedupe ─► Google Sheets
-   LinkedIn)       │      requests                extract     role,       MD5 id    Student_Jobs
- Elbit job feed ───┘      Selenium                JSON        seniority,            Junior_Jobs
-                          undetected-chromedriver             location, date
+                     ┌─► platform feed (Comeet, Workday, Ashby, ──────────┐
+ company_urls.txt ───┤   Greenhouse, Lever, SmartRecruiters)              │
+                     └─► scrape (3 tiers) ─► Ollama LLM extract ──────────┤
+ JobSpy (Indeed, LinkedIn) ───────────────────────────────────────────────┼─► filter ─► dedupe ─► Google Sheets
+ JSON job feeds (local config) ───────────────────────────────────────────┘   role,      MD5 id    Student_Jobs
+                                                                              location,            Junior_Jobs
+                                                                              date
 ```
 
 ## What it does
 
-1. **Collects** postings from three kinds of source: a curated list of career-page URLs (`company_urls.txt`), the Indeed and LinkedIn boards through [JobSpy](https://github.com/Bunsly/JobSpy), and Elbit Systems' public JSON job feed (read directly, no scraping).
-2. **Scrapes** each career page with the cheapest method that works, escalating only when needed (see below).
-3. **Extracts** title, location, description, qualifications, date posted and job URL from the page text with a local Ollama model (`qwen2.5:7b` by default), calling its HTTP API.
-4. **Filters**: software roles only (English and Hebrew keywords), Israeli locations only, seniors and leads rejected, old postings dropped.
-5. **Deduplicates** against everything already in the sheet.
-6. **Writes** new rows to two tabs, `Student_Jobs` and `Junior_Jobs`, inserted at the top so each tab reads newest to oldest.
-7. **Reports**: every run writes a debug report that classifies each source as `SAVED`, `FILTERED`, `NO_JOBS` or `FAILED`.
+1. **Collects** postings from three kinds of source: a curated list of career-page URLs (`company_urls.txt`), the Indeed and LinkedIn boards through [JobSpy](https://github.com/speedyapply/JobSpy), and JSON job feeds of career sites listed in the local config.
+2. **Reads platform data first**: when a career page runs on a hiring platform with public job data, the jobs are read from that data directly, with no scraping or AI step (see below).
+3. **Scrapes** every other career page with the cheapest method that works, escalating only when needed.
+4. **Extracts** title, location, description, qualifications, date posted and job URL from the page text with a local Ollama model (`qwen2.5:7b` by default), calling its HTTP API.
+5. **Filters**: software roles only (English and Hebrew keywords), Israeli locations only, seniors and leads rejected, old postings dropped.
+6. **Deduplicates** against everything already in the sheet.
+7. **Writes** new rows to two tabs, `Student_Jobs` and `Junior_Jobs`, inserted at the top so each tab reads newest to oldest.
+8. **Reports**: every run writes a debug report that classifies each source as `SAVED`, `FILTERED`, `NO_JOBS`, `FAILED` or `SKIPPED`, and marks sources read from platform data.
 
 ## How it works
+
+### Hiring-platform feeds (`job_feeds.py`)
+Many career pages are a hiring platform's widget, and the platform publishes the same jobs as structured data. For each URL the scraper first checks the URL, then the page's HTML, for one of these, and reads it directly:
+
+| Platform | Source |
+|----------|--------|
+| Comeet | the position list embedded in the company's hosted Comeet page |
+| Workday | the public `/wday/cxs/<tenant>/<site>/jobs` search, keeping the filters in the saved URL |
+| Ashby, Greenhouse, Lever (incl. EU), SmartRecruiters | their public job-board APIs |
+| Single-file JSON feeds | configured per site in `local_config.json` |
+
+This gives exact titles, locations, dates and per-job links, and skips the AI step for those pages. Full postings are fetched only for titles that can pass the role filter. Detection only trusts explicit markers: a Comeet ID is accepted from a `comeet_uid`-style field or a hosted-page link, never from any number that looks like one, and a Comeet board linked from a company page must list that company's domain. If a feed fails or the page has none, the page goes through the normal scraping path.
 
 ### Three-tier scraping
 | Tier | Used for |
 |------|----------|
-| `requests` + BeautifulSoup | Plain HTML pages. A hard 404/410 aborts all tiers; a 403 or 429 jumps straight to tier 3; a Cloudflare challenge page escalates to tier 2. |
+| One HTTP request + BeautifulSoup | Plain HTML pages, fetched with [`curl_cffi`](https://github.com/lexiforest/curl_cffi) and a Chrome-like TLS handshake when it is installed (plain `requests` otherwise). A hard 404/410 aborts all tiers; a 403 or 429 jumps straight to tier 3; a Cloudflare challenge page escalates to tier 2. |
 | Headless Selenium | Known JavaScript-rendered platforms (Workday, Greenhouse, Lever, SmartRecruiters, Comeet, iCIMS, Eightfold, Taleo, SuccessFactors and others skip tier 1 entirely), and "shell" pages that load with no job content. A smart wait polls until the page stops changing. |
 | `undetected-chromedriver` | Sites that block automation, and anything tier 2 could not load. |
 
 A DNS pre-check skips hosts that no longer resolve, and LinkedIn career pages are skipped outright because they block headless clients.
 
 ### LLM extraction
-- The prompt asks for strict JSON (`{"jobs": [...]}`) and forbids inventing jobs.
+- The prompt forbids inventing jobs, and the answer is constrained to a JSON schema of the job fields (Ollama structured outputs), so field names and types can't drift.
 - Long pages are split into overlapping chunks (8000 characters, 400 overlap, at most 4 chunks) because a 7B model extracts poorly from very long input. Results are merged and deduplicated by title and URL.
 - If the JSON comes back truncated, the call is retried with a larger token budget (`num_predict` 2048 to 4096). If it is still cut off, the jobs written out in full before the cut are kept instead of discarding the whole chunk. If the server rejects `format=json`, it retries without it. Markdown fences and trailing commas, both common LLM mistakes, are stripped before parsing.
 - Prompt text that leaks into a field (for example "N/A if not found") is detected and blanked.
@@ -47,7 +62,8 @@ A DNS pre-check skips hosts that no longer resolve, and LinkedIn career pages ar
 - **Pinned browser**: Chrome and ChromeDriver come from [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) binaries in `chrome/` (see `chrome/README.md`), so a silent browser auto-update cannot break an overnight run. The pinned binary's major version is passed to `undetected-chromedriver` explicitly, because its auto-detection falls back to a stale default for a portable Chrome.
 - **Process cleanup**: each browser session runs inside a context manager that tries a graceful `driver.quit()`, force-kills the driver's process tree by PID if it survives, and then runs a blanket `taskkill` sweep, because Chrome's crashpad handler can outlive a clean quit. Orphans from an interrupted previous run are also killed at startup.
 - **Rate limits**: Google Sheets writes are batched and retried on HTTP 429.
-- **Gaming pause**: while a fullscreen game or app is in front, the run saves what it has, unloads the Ollama model to free the GPU, and resumes when the app closes.
+- **Gaming pause**: while one of your games is running, the run saves what it has, unloads the Ollama model to free the GPU, and resumes when the game closes. Games are recognised by process name: the executables in your Steam, GOG and Epic install folders (found through the stores' own settings) plus anything listed in a local, git-ignored `games.txt`. Launchers, clients, crash handlers and installers don't count. The log only says that a game is running, never which.
+- **Clean ending**: Task Scheduler stops a task after 2 hours, but that kills only the launcher, not the Python process, so a long-paused run used to keep running and block later starts. The run now ends itself at 1 h 50 min: it saves what it found, writes the report and lists the pages it didn't reach as `SKIPPED`.
 
 ### Debug report
 Each run writes `debug/debug_YYYYMMDD_HHMM.txt`. From a real run: 374 raw jobs extracted, 30 saved, across 92 sources in 37 minutes (3 `SAVED`, 43 `FILTERED`, 41 `NO_JOBS`, 5 `FAILED`). The `FAILED` section lists the URLs worth fixing in `company_urls.txt`.
@@ -67,7 +83,10 @@ ollama pull qwen2.5:7b
 1. **Chrome:** download matching Chrome and ChromeDriver zips from Chrome for Testing and unzip them into `chrome/`. Details in `chrome/README.md`.
 2. **Google Sheets:** create a sheet named `job-scrapper` (or pass `--sheet`), and share it with the service account's email as an editor.
 3. **Credentials:** `set GOOGLE_SHEETS_CREDS=C:\path\to\service-account.json`
-4. **URLs:** create `company_urls.txt` with one career-page URL per line (`#` starts a comment). The file is git-ignored.
+4. **URLs:** create `company_urls.txt` with one career-page URL per line. A line starting with `#`, or anything after ` #` on a line, is a comment.
+5. **Optional local settings:** copy `local_config.example.json` to `local_config.json` for Israel-only boards, display names, extra JavaScript-rendered sites and single-file JSON job feeds, and `games.example.txt` to `games.txt` for games the store scan misses.
+
+`company_urls.txt`, `local_config.json` and `games.txt` are personal and git-ignored; the public code holds no company list and no game names.
 
 ```powershell
 python job_scraper.py                 # full run
@@ -93,10 +112,10 @@ pip install -r requirements-dev.txt
 pytest tests
 ```
 
-The suite covers the pure logic offline: date normalization, the dedup key (including a Hebrew-title regression), role and location classification, text cleaning, company-name extraction, chunking, AI-response parsing (including the truncation retry and salvage, against a faked Ollama response), and the whole `filter_jobs` pipeline. Scraping, the live Ollama server and Sheets need live services and are not unit-tested; their health shows up in the debug report instead.
+The suite covers the pure logic offline: date normalization, the dedup key (including a Hebrew-title regression), role and location classification, text cleaning, company-name extraction, chunking, AI-response parsing (including the truncation retry and salvage, against a faked Ollama response), the whole `filter_jobs` pipeline, every platform feed adapter against faked platform responses, feed detection (including numbers that only look like Comeet IDs), game detection, the pause and run deadline, and the run report. Live scraping, the live Ollama server and Sheets need live services and are not unit-tested; their health shows up in the debug report instead.
 
 ## Limitations
-- Windows-oriented: pinned `win64` Chrome binaries, `taskkill` cleanup, and the fullscreen check use Windows APIs.
+- Windows-oriented: pinned `win64` Chrome binaries, `taskkill` cleanup, and the game check (process list, store folders from the registry) use Windows APIs.
 - No automated tests yet for the scraping tiers or the Sheets writer.
 - The company list is not committed, so a fresh clone needs its own `company_urls.txt`.
 - JobSpy is limited to Indeed and LinkedIn; other boards it supports were either behind authentication or returned nothing useful for Israel.

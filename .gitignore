@@ -9,6 +9,9 @@ run_job_scraper.bat
 chrome/chrome-win64/
 chrome/chromedriver-win64/
 company_urls.txt
+# Personal, local-only settings (see the *.example.* files)
+games.txt
+local_config.json
 
 
 .pytest_cache/

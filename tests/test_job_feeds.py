@@ -1,0 +1,181 @@
+"""Hiring-platform feed adapters, against faked platform responses. Placeholder companies only."""
+
+import json
+import logging
+
+import pytest
+
+import job_feeds as jf
+
+LOG = logging.getLogger("test")
+
+
+class FakeResponse:
+    def __init__(self, data=None, text=None, status=200):
+        self._data, self.text, self.status_code = data, text if text is not None else json.dumps(data), status
+
+    def json(self):
+        return self._data if self._data is not None else json.loads(self.text)
+
+
+def fake_get(routes):
+    """http_get replacement: the first route whose key is in the URL answers."""
+    def get(url, *a, **kw):
+        for key, resp in routes.items():
+            if key in url:
+                return resp
+        raise AssertionError(f"unexpected GET {url}")
+    return get
+
+
+# -- detection -------------------------------------------------------------------
+
+@pytest.mark.parametrize("url, kind", [
+    ("https://www.comeet.com/jobs/acme/AB.123", "comeet"),
+    ("https://acme.wd5.myworkdayjobs.com/AcmeCareers?locationHierarchy1=abc&timeType=x", "workday"),
+    ("https://acme.wd1.myworkdayjobs.com/en-US/External", "workday"),
+    ("https://wd3.myworkdaysite.com/recruiting/acme/acme-site?jobFamilyGroup=1", "workday"),
+    ("https://jobs.ashbyhq.com/acme", "ashby"),
+    ("https://boards.greenhouse.io/acme", "greenhouse"),
+    ("https://jobs.lever.co/acme", "lever"),
+    ("https://jobs.smartrecruiters.com/Acme1", "smartrecruiters"),
+])
+def test_detect_feed_from_url(url, kind):
+    assert jf.detect_feed(url)[0] == kind
+
+
+def test_workday_detection_reads_tenant_site_and_filters():
+    kind, p = jf.detect_feed("https://acme.wd5.myworkdayjobs.com/AcmeCareers?locationHierarchy1=a&locationHierarchy1=b")
+    assert (p["tenant"], p["site"]) == ("acme", "AcmeCareers")
+    assert p["facets"] == {"locationHierarchy1": ["a", "b"]}
+
+
+def test_detect_embedded_widgets_on_a_company_page():
+    page = '<script src="https://boards.greenhouse.io/embed/job_board/js?for=acmeco"></script>'
+    assert jf.detect_feed("https://acme.example/careers", page) == ("greenhouse", {"id": "acmeco"})
+    page = 'var comeetvar = {"comeet_token":"X","comeet_uid":"AB.123"};'
+    kind, p = jf.detect_feed("https://www.acme.example/careers", page)
+    assert kind == "comeet" and p["uid"] == "AB.123" and p["name"] == "acme"
+
+
+def test_numbers_that_merely_look_like_comeet_ids_are_ignored():
+    page = '<svg height="30.752"><rect rx="12.967"/></svg> {"pid": "1A.374"}'
+    assert jf.detect_feed("https://acme.example/careers", page) is None
+
+
+def test_fetch_feed_jobs_falls_back_when_there_is_no_feed(monkeypatch):
+    monkeypatch.setattr(jf, "http_get", fake_get({"acme.example": FakeResponse(text="<html>jobs</html>")}))
+    assert jf.fetch_feed_jobs("https://acme.example/careers", LOG) is None
+
+
+def test_fetch_feed_jobs_falls_back_when_the_feed_breaks(monkeypatch):
+    def boom(*a, **kw):
+        raise ConnectionError("down")
+    monkeypatch.setattr(jf, "http_get", boom)
+    assert jf.fetch_feed_jobs("https://jobs.ashbyhq.com/acme", LOG) is None
+
+
+# -- Comeet ----------------------------------------------------------------------------
+
+def _comeet_page(uid="AB.123", domains=("acme.example",)):
+    company = {"company_uid": uid, "name": "Acme", "company_domain_set": list(domains)}
+    positions = [{
+        "name": "Junior Backend Developer", "company_name": "Acme",
+        "location": {"city": "Haifa", "country": "IL"}, "time_updated": "2026-11-20T10:00:00Z",
+        "url_comeet_hosted_page": "https://www.comeet.com/jobs/acme/AB.123/junior/1",
+        "custom_fields": {"details": [{"name": "Description", "value": "<p>Build APIs.</p>"},
+                                      {"name": "Requirements", "value": "<ul><li>Python</li></ul>"}]},
+    }]
+    return f"<script>COMPANY_DATA = {json.dumps(company)};\nCOMPANY_POSITIONS_DATA = {json.dumps(positions)};</script>"
+
+
+def test_comeet_rows(monkeypatch):
+    monkeypatch.setattr(jf, "http_get", fake_get({"comeet.com/jobs/acme/AB.123": FakeResponse(text=_comeet_page())}))
+    [row] = jf.comeet_jobs("acme", "AB.123", "careers.acme.example")
+    assert row == {"title": "Junior Backend Developer", "company": "Acme", "location": "Haifa, Israel",
+                   "description": "Build APIs.", "qualifications": "Python", "date_posted": "2026-11-20",
+                   "url": "https://www.comeet.com/jobs/acme/AB.123/junior/1"}
+
+
+def test_comeet_board_of_another_company_is_rejected(monkeypatch):
+    page = _comeet_page(domains=("someone-else.example",))
+    monkeypatch.setattr(jf, "http_get", fake_get({"comeet.com": FakeResponse(text=page)}))
+    with pytest.raises(ValueError):
+        jf.comeet_jobs("acme", "AB.123", "acme.example")
+
+
+# -- Workday ---------------------------------------------------------------------------
+
+def test_workday_fetches_details_only_for_titles_that_can_pass(monkeypatch):
+    listing = {"total": 2, "jobPostings": [
+        {"title": "Junior Software Engineer", "externalPath": "/job/Haifa/Junior_R1", "locationsText": "Israel, Haifa", "postedOn": "Posted Today"},
+        {"title": "Senior Director", "externalPath": "/job/Haifa/Director_R2", "locationsText": "Israel, Haifa", "postedOn": "Posted Today"},
+    ]}
+    detail = {"jobPostingInfo": {"title": "Junior Software Engineer", "location": "Israel, Haifa", "startDate": "2026-11-21",
+                                 "jobDescription": "<p>Write code.</p><p>Requirements:</p><ul><li>C++</li></ul>",
+                                 "externalUrl": "https://acme.wd5.myworkdayjobs.com/Site/job/Haifa/Junior_R1"}}
+    posts, gets = [], []
+    monkeypatch.setattr(jf, "http_post_json", lambda url, body: posts.append(body) or FakeResponse(listing))
+    monkeypatch.setattr(jf, "http_get", lambda url, **kw: gets.append(url) or FakeResponse(detail))
+    rows = jf.workday_jobs("acme.wd5.myworkdayjobs.com", "acme", "Site", {"x": ["1"]},
+                           title_ok=lambda t: "Senior" not in t and "Director" not in t)
+    assert len(gets) == 1 and gets[0].endswith("/wday/cxs/acme/Site/job/Haifa/Junior_R1")
+    assert posts[0]["appliedFacets"] == {"x": ["1"]} and posts[0]["searchText"] == ""
+    assert rows[0]["qualifications"] == "C++" and rows[0]["description"] == "Write code."
+    assert rows[0]["date_posted"] == "2026-11-21" and rows[0]["location"] == "Israel, Haifa"
+
+
+# -- Ashby, Greenhouse, Lever, SmartRecruiters ------------------------------------------
+
+def test_ashby_rows(monkeypatch):
+    data = {"jobs": [{"title": "QA Engineer", "location": "Tel Aviv", "isListed": True,
+                      "address": {"postalAddress": {"addressCountry": "Israel"}},
+                      "descriptionPlain": "Test things.\nRequirements\nPytest", "publishedAt": "2026-11-01T00:00:00Z",
+                      "jobUrl": "https://jobs.ashbyhq.com/acme/1"},
+                     {"title": "Hidden", "isListed": False}]}
+    monkeypatch.setattr(jf, "http_get", fake_get({"ashbyhq.com": FakeResponse(data)}))
+    [row] = jf.ashby_jobs("acme")
+    assert (row["location"], row["qualifications"], row["date_posted"]) == ("Tel Aviv, Israel", "Pytest", "2026-11-01")
+
+
+def test_greenhouse_rows(monkeypatch):
+    data = {"jobs": [{"title": "Data Engineer", "company_name": "Acme", "location": {"name": "Haifa, Israel"},
+                      "content": "&lt;p&gt;Pipelines&lt;/p&gt;", "first_published": "2026-10-05T09:00:00-04:00",
+                      "absolute_url": "https://boards.greenhouse.io/acme/jobs/1"}]}
+    monkeypatch.setattr(jf, "http_get", fake_get({"greenhouse.io": FakeResponse(data)}))
+    [row] = jf.greenhouse_jobs("acme")
+    assert (row["company"], row["location"], row["description"]) == ("Acme", "Haifa, Israel", "Pipelines")
+
+
+def test_lever_rows(monkeypatch):
+    data = [{"text": "Backend Developer", "categories": {"location": "Haifa"}, "country": "IL",
+             "createdAt": 1767225600000, "hostedUrl": "https://jobs.lever.co/acme/1",
+             "descriptionPlain": "Services.", "lists": [{"text": "Requirements", "content": "<li>Go</li>"}]}]
+    monkeypatch.setattr(jf, "http_get", fake_get({"lever.co": FakeResponse(data)}))
+    [row] = jf.lever_jobs("acme")
+    assert (row["location"], row["qualifications"], row["date_posted"]) == ("Haifa, Israel", "Go", "2026-01-01")
+
+
+def test_smartrecruiters_keeps_israeli_jobs_that_can_pass(monkeypatch):
+    listing = {"totalFound": 3, "content": [
+        {"name": "Junior Developer", "location": {"city": "Tel Aviv", "country": "il"}, "releasedDate": "2026-11-02T00:00:00Z", "ref": "https://api.smartrecruiters.com/v1/companies/Acme1/postings/1"},
+        {"name": "Junior Developer", "location": {"city": "Lisbon", "country": "pt"}, "ref": "x2"},
+        {"name": "Sales Manager", "location": {"city": "Tel Aviv", "country": "il"}, "ref": "x3"},
+    ]}
+    detail = {"company": {"name": "Acme"}, "postingUrl": "https://jobs.smartrecruiters.com/Acme1/1",
+              "jobAd": {"sections": {"jobDescription": {"text": "<p>Code</p>"}, "qualifications": {"text": "<p>Java</p>"}}}}
+    monkeypatch.setattr(jf, "http_get", fake_get({"postings?": FakeResponse(listing), "postings/1": FakeResponse(detail)}))
+    rows = jf.smartrecruiters_jobs("Acme1", title_ok=lambda t: "Sales" not in t)
+    assert [(r["location"], r["qualifications"]) for r in rows] == [("Tel Aviv, Israel", "Java")]
+
+
+# -- JSON job feeds from local_config.json ----------------------------------------------
+
+def test_json_feed_row_uses_city_codes_and_requirements():
+    cfg = {"company": "Acme", "job_url": "https://careers.acme.example/job/?id={jobId}", "city_codes": {"100": "Haifa"}}
+    job = {"jobId": 7, "jobTitle": "Firmware Engineer", "openDate": "2026-11-03T08:00:00", "area": "North",
+           "description": "&lt;div&gt;Build firmware&lt;/div&gt;&lt;div&gt;Requirements&lt;/div&gt;&lt;div&gt;C&lt;/div&gt;",
+           "requirements": "", "extendedProperties": [{"PropertyName": "Cities", "Value": "100"}]}
+    row = jf.json_feed_row(job, cfg)
+    assert (row["location"], row["description"], row["qualifications"]) == ("Haifa, Israel", "Build firmware", "C")
+    assert row["url"] == "https://careers.acme.example/job/?id=7" and row["date_posted"] == "2026-11-03"

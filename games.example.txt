@@ -1,0 +1,7 @@
+# Copy to games.txt (git-ignored). While any of these games runs, the scraper
+# pauses and frees the GPU. Steam, GOG and Epic games are found automatically;
+# list only what they miss. A line ending in .exe is a game executable; any
+# other line is a folder whose .exe files all count as the game.
+
+C:\Games\SomeGame
+SomeOtherGame.exe
