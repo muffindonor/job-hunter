@@ -26,7 +26,7 @@ import subprocess
 import signal
 from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -126,6 +126,7 @@ def write_debug_report(
       FILTERED -- AI found jobs but all were filtered (senior/non-IL/duplicate/hollow)
       SAVED    -- at least one job written to the sheet
       SKIPPED  -- not reached: the run ended at its time limit
+      RESTING  -- not visited: no jobs found several runs in a row, checked every few days
     An optional "via" ("feed" or "ai") says how the jobs were read.
     """
     failed   = [r for r in url_results if r["status"] == "FAILED"]
@@ -133,6 +134,7 @@ def write_debug_report(
     filtered = [r for r in url_results if r["status"] == "FILTERED"]
     saved    = [r for r in url_results if r["status"] == "SAVED"]
     skipped  = [r for r in url_results if r["status"] == "SKIPPED"]
+    resting  = [r for r in url_results if r["status"] == "RESTING"]
 
     def tag(r):
         return " [feed]" if r.get("via") == "feed" else ""
@@ -162,15 +164,23 @@ def write_debug_report(
         f"  {'NO_JOBS':<10} {len(no_jobs):>3}  -- scraped OK, AI found nothing",
         f"  {'FAILED':<10} {len(failed):>3}  -- could not scrape (blocked/broken URL)",
         f"  {'SKIPPED':<10} {len(skipped):>3}  -- not reached, run ended at its time limit",
+        f"  {'RESTING':<10} {len(resting):>3}  -- not visited, no jobs several runs in a row",
         f"  {'VIA FEED':<10} {sum(r.get('via') == 'feed' for r in url_results):>3}  -- read from a hiring platform's data, no AI",
         sep2,
         "",
     ]
 
     if skipped:
-        lines.append("  >> SKIPPED URLs  (the run ended before reaching these; next run covers them)")
+        lines.append("  >> SKIPPED URLs  (the run ended before reaching these; the next run starts with them)")
         lines.append(sep2)
         for r in skipped:
+            lines.append(f"  {r['url']}")
+        lines.append("")
+
+    if resting:
+        lines.append("  zz RESTING URLs  (no jobs found several runs in a row; checked again every few days)")
+        lines.append(sep2)
+        for r in resting:
             lines.append(f"  {r['url']}")
         lines.append("")
 
@@ -1938,6 +1948,57 @@ def wait_while_gaming(log: logging.Logger, before_pause=None, deadline: datetime
     return True
 
 
+# -- Run state: carry unreached pages over, rest pages that keep coming back empty ------
+# Kept in a local, git-ignored file because it holds the company URLs.
+
+RUN_STATE_PATH = Path(__file__).parent / "run_state.json"
+REST_AFTER_EMPTY_RUNS = 4   # AI pages with no jobs this many runs in a row (two days of runs)...
+REST_DAYS = 3               # ...are checked only once every this many days
+
+
+def load_run_state(path: Path = RUN_STATE_PATH) -> dict:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        state = {}
+    state.setdefault("skipped", [])
+    state.setdefault("empty", {})
+    return state
+
+
+def save_run_state(state: dict, path: Path = RUN_STATE_PATH):
+    # Written in place, so the file keeps its user-only permissions.
+    path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def plan_urls(urls: list, state: dict, today: date) -> tuple:
+    """Return (to_visit, resting). Pages the last run didn't reach go first, so a
+    shortened run never leaves the same pages out twice. AI pages that found no jobs
+    REST_AFTER_EMPTY_RUNS runs in a row are visited only every REST_DAYS days."""
+    carried = set(state["skipped"])
+    ordered = [u for u in urls if u in carried] + [u for u in urls if u not in carried]
+    visit, resting = [], []
+    for u in ordered:
+        e = state["empty"].get(u)
+        rest = (e and e["runs"] >= REST_AFTER_EMPTY_RUNS
+                and (today - date.fromisoformat(e["last_checked"])).days < REST_DAYS)
+        (resting if rest else visit).append(u)
+    return visit, resting
+
+
+def update_run_state(state: dict, url_results: list, urls: list, today: date) -> dict:
+    state["skipped"] = [r["url"] for r in url_results if r["status"] == "SKIPPED"]
+    for r in url_results:
+        if r["status"] == "NO_JOBS" and r.get("via") == "ai":
+            runs = state["empty"].get(r["url"], {}).get("runs", 0) + 1
+            state["empty"][r["url"]] = {"runs": runs, "last_checked": today.isoformat()}
+        elif r["status"] in ("SAVED", "FILTERED"):
+            state["empty"].pop(r["url"], None)
+    known = set(urls)
+    state["empty"] = {u: e for u, e in state["empty"].items() if u in known}
+    return state
+
+
 def main():
     parser = argparse.ArgumentParser(description="Automated job listings scraper -> Google Sheets")
     parser.add_argument("--sheet", default="job-scrapper",
@@ -2052,6 +2113,17 @@ def main():
         log.info("[urls] Skipping %d URL(s) covered by a direct feed: %s", len(feed_covered), ", ".join(feed_covered))
         urls = [u for u in urls if u not in feed_covered]
 
+    all_urls = urls
+    run_state = load_run_state()
+    urls, resting = plan_urls(all_urls, run_state, start_time.date())
+    carried = sum(u in set(run_state["skipped"]) for u in urls)
+    if carried:
+        log.info("[urls] Starting with %d page(s) the last run didn't reach", carried)
+    if resting:
+        log.info("[urls] Resting %d page(s) that found no jobs %d runs in a row (checked every %d days)",
+                 len(resting), REST_AFTER_EMPTY_RUNS, REST_DAYS)
+        url_results += [{"url": u, "status": "RESTING", "jobs_found": 0, "jobs_saved": 0} for u in resting]
+
     # -- 6. Company URL scrape loop --------------------------------------------
 
     def _dns_ok(url: str) -> bool:
@@ -2134,6 +2206,10 @@ def main():
 
     # -- 8. Save to Sheets -----------------------------------------------------
     save_pending()
+    try:
+        save_run_state(update_run_state(run_state, url_results, all_urls, start_time.date()))
+    except OSError as e:
+        log.warning("[state] Could not save run state: %s", e)
 
     # -- 9. Summary ------------------------------------------------------------
     duration = datetime.now() - start_time
@@ -2151,7 +2227,9 @@ def main():
     print(f"  URLs scraped:   {len(urls) - len(failed_urls)}/{len(urls)}")
     skipped = sum(r["status"] == "SKIPPED" for r in url_results)
     if skipped:
-        print(f"  Not reached:    {skipped} URL(s) -- run ended at its time limit")
+        print(f"  Not reached:    {skipped} URL(s) -- run ended at its time limit; the next run starts with them")
+    if resting:
+        print(f"  Resting:        {len(resting)} URL(s) with no jobs lately, checked every {REST_DAYS} days")
     print(f"  New jobs saved: {total} ({len(all_new[TAB_STUDENT])} student, {len(all_new[TAB_JUNIOR])} junior)")
     if failed_urls:
         print(f"  Failed URLs:    {len(failed_urls)}")

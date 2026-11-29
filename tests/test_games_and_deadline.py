@@ -1,6 +1,6 @@
 """Game detection, the pause/deadline logic and the run report. Placeholder names only."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import job_scraper as js
 
@@ -80,3 +80,59 @@ def test_url_list_strips_trailing_comments_but_keeps_page_anchors(tmp_path):
                  "# DISABLED: https://c.example/jobs\n", encoding="utf-8")
     assert js.load_urls(str(f), js.logging.getLogger("t")) == [
         "https://a.example/jobs", "https://b.example/about/#careers"]
+
+
+# -- run state: carried-over pages and resting empty pages ------------------------------
+
+def test_new_state_file_is_empty(tmp_path):
+    assert js.load_run_state(tmp_path / "none.json") == {"skipped": [], "empty": {}}
+    (tmp_path / "bad.json").write_text("{not json", encoding="utf-8")
+    assert js.load_run_state(tmp_path / "bad.json") == {"skipped": [], "empty": {}}
+
+
+def test_pages_the_last_run_missed_go_first():
+    urls = ["https://a.example", "https://b.example", "https://c.example"]
+    state = {"skipped": ["https://c.example", "https://gone.example"], "empty": {}}
+    visit, resting = js.plan_urls(urls, state, date(2026, 1, 10))
+    assert visit == ["https://c.example", "https://a.example", "https://b.example"] and resting == []
+
+
+def test_pages_that_keep_coming_back_empty_rest_for_a_few_days():
+    today = date(2026, 1, 10)
+    n = js.REST_AFTER_EMPTY_RUNS
+    state = {"skipped": [], "empty": {
+        "https://a.example": {"runs": n, "last_checked": "2026-01-09"},                 # rests
+        "https://b.example": {"runs": n, "last_checked": "2026-01-01"},                 # due again
+        "https://c.example": {"runs": n - 1, "last_checked": "2026-01-09"},             # not yet
+    }}
+    visit, resting = js.plan_urls(["https://a.example", "https://b.example", "https://c.example"], state, today)
+    assert resting == ["https://a.example"] and visit == ["https://b.example", "https://c.example"]
+
+
+def test_state_update_counts_empty_ai_pages_and_resets_on_jobs(tmp_path):
+    today = date(2026, 1, 10)
+    state = {"skipped": ["https://old.example"], "empty": {
+        "https://a.example": {"runs": 2, "last_checked": "2026-01-09"},
+        "https://b.example": {"runs": 5, "last_checked": "2026-01-01"},
+        "https://removed.example": {"runs": 1, "last_checked": "2026-01-01"},
+    }}
+    results = [
+        {"url": "https://a.example", "status": "NO_JOBS", "via": "ai"},
+        {"url": "https://b.example", "status": "FILTERED", "via": "ai"},
+        {"url": "https://feed.example", "status": "NO_JOBS", "via": "feed"},   # feeds are cheap: never rest
+        {"url": "https://c.example", "status": "SKIPPED"},
+    ]
+    urls = ["https://a.example", "https://b.example", "https://c.example", "https://feed.example"]
+    js.update_run_state(state, results, urls, today)
+    assert state == {"skipped": ["https://c.example"],
+                     "empty": {"https://a.example": {"runs": 3, "last_checked": "2026-01-10"}}}
+    js.save_run_state(state, tmp_path / "s.json")
+    assert js.load_run_state(tmp_path / "s.json") == state
+
+
+def test_debug_report_lists_resting_urls(tmp_path):
+    report = tmp_path / "debug.txt"
+    results = [{"url": "https://r.example/jobs", "status": "RESTING", "jobs_found": 0, "jobs_saved": 0}]
+    js.write_debug_report(report, results, tmp_path / "no.log", datetime.now(), timedelta(minutes=1), "sheet")
+    text = report.read_text(encoding="utf-8")
+    assert "RESTING URLs" in text and "https://r.example/jobs" in text

@@ -21,7 +21,7 @@ An unattended Python pipeline that collects junior and student software jobs in 
 5. **Filters**: software roles only (English and Hebrew keywords), Israeli locations only, seniors and leads rejected, old postings dropped.
 6. **Deduplicates** against everything already in the sheet.
 7. **Writes** new rows to two tabs, `Student_Jobs` and `Junior_Jobs`, inserted at the top so each tab reads newest to oldest.
-8. **Reports**: every run writes a debug report that classifies each source as `SAVED`, `FILTERED`, `NO_JOBS`, `FAILED` or `SKIPPED`, and marks sources read from platform data.
+8. **Reports**: every run writes a debug report that classifies each source as `SAVED`, `FILTERED`, `NO_JOBS`, `FAILED`, `SKIPPED` or `RESTING`, and marks sources read from platform data.
 
 ## How it works
 
@@ -63,7 +63,8 @@ A DNS pre-check skips hosts that no longer resolve, and LinkedIn career pages ar
 - **Process cleanup**: each browser session runs inside a context manager that tries a graceful `driver.quit()`, force-kills the driver's process tree by PID if it survives, and then runs a blanket `taskkill` sweep, because Chrome's crashpad handler can outlive a clean quit. Orphans from an interrupted previous run are also killed at startup.
 - **Rate limits**: Google Sheets writes are batched and retried on HTTP 429.
 - **Gaming pause**: while one of your games is running, the run saves what it has, unloads the Ollama model to free the GPU, and resumes when the game closes. Games are recognised by process name: the executables in your Steam, GOG and Epic install folders (found through the stores' own settings) plus anything listed in a local, git-ignored `games.txt`. Launchers, clients, crash handlers and installers don't count. The log only says that a game is running, never which.
-- **Clean ending**: Task Scheduler stops a task after 2 hours, but that kills only the launcher, not the Python process, so a long-paused run used to keep running and block later starts. The run now ends itself at 1 h 50 min: it saves what it found, writes the report and lists the pages it didn't reach as `SKIPPED`.
+- **Clean ending**: Task Scheduler stops a task after 2 hours, but that kills only the launcher, not the Python process, so a long-paused run used to keep running and block later starts. The run now ends itself at 1 h 50 min: it saves what it found, writes the report and lists the pages it didn't reach as `SKIPPED`. The next run starts with those pages, so a shortened run never leaves the same companies out twice.
+- **Resting empty pages**: a page the AI found no jobs on four runs in a row (two days) is checked only every three days after that, and listed as `RESTING`; it goes back to every run as soon as it shows jobs. Platform feeds are cheap and are always read. Both lists are kept in a local, git-ignored `run_state.json`.
 
 ### Debug report
 Each run writes `debug/debug_YYYYMMDD_HHMM.txt`. From a real run: 374 raw jobs extracted, 30 saved, across 92 sources in 37 minutes (3 `SAVED`, 43 `FILTERED`, 41 `NO_JOBS`, 5 `FAILED`). The `FAILED` section lists the URLs worth fixing in `company_urls.txt`.
@@ -86,7 +87,7 @@ ollama pull qwen2.5:7b
 4. **URLs:** create `company_urls.txt` with one career-page URL per line. A line starting with `#`, or anything after ` #` on a line, is a comment.
 5. **Optional local settings:** copy `local_config.example.json` to `local_config.json` for Israel-only boards, display names, extra JavaScript-rendered sites and single-file JSON job feeds, and `games.example.txt` to `games.txt` for games the store scan misses.
 
-`company_urls.txt`, `local_config.json` and `games.txt` are personal and git-ignored; the public code holds no company list and no game names.
+`company_urls.txt`, `local_config.json`, `games.txt` and the generated `run_state.json` are personal and git-ignored; the public code holds no company list and no game names.
 
 ```powershell
 python job_scraper.py                 # full run
