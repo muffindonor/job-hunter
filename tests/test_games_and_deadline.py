@@ -4,6 +4,8 @@ from datetime import date, datetime, timedelta
 
 import job_scraper as js
 
+REAL_ASK_TO_START_NOW = js.ask_to_start_now  # captured before the conftest fixture fakes it
+
 
 def test_games_file_splits_executables_and_folders(tmp_path):
     f = tmp_path / "games.txt"
@@ -136,3 +138,49 @@ def test_debug_report_lists_resting_urls(tmp_path):
     js.write_debug_report(report, results, tmp_path / "no.log", datetime.now(), timedelta(minutes=1), "sheet")
     text = report.read_text(encoding="utf-8")
     assert "RESTING URLs" in text and "https://r.example/jobs" in text
+
+
+# -- "start now?" prompt while a game is running ------------------------------------------
+
+def _gaming(monkeypatch, answer, game_states):
+    states = iter(game_states)
+    monkeypatch.setattr(js, "running_game", lambda: next(states))
+    monkeypatch.setattr(js, "_unload_ollama_model", lambda log: None)
+    monkeypatch.setattr(js, "GAME_CHECK_INTERVAL", 0)
+    monkeypatch.setattr(js, "_gaming_override", False)
+    monkeypatch.setattr(js, "show_console", lambda: shown.append(1))
+    asked = []
+    monkeypatch.setattr(js, "ask_to_start_now", lambda: asked.append(1) or answer)
+    shown = []
+    return asked, shown
+
+
+def test_yes_starts_right_away_and_shows_the_window(monkeypatch):
+    asked, shown = _gaming(monkeypatch, True, ["somegame.exe"])
+    saved = []
+    assert js.wait_while_gaming(js.logging.getLogger("t"), lambda: saved.append(1)) is True
+    assert asked == [1] and shown == [1] and saved == [1]
+
+
+def test_after_yes_the_run_neither_asks_nor_pauses_again(monkeypatch):
+    asked, _ = _gaming(monkeypatch, True, ["somegame.exe"])     # running_game is checked only once
+    log = js.logging.getLogger("t")
+    assert js.wait_while_gaming(log) is True
+    assert js.wait_while_gaming(log) is True and js.wait_while_gaming(log) is True
+    assert asked == [1]
+
+
+def test_no_or_no_answer_waits_as_usual(monkeypatch):
+    asked, shown = _gaming(monkeypatch, False, ["somegame.exe", "somegame.exe", None])
+    future = datetime.now() + timedelta(hours=1)
+    assert js.wait_while_gaming(js.logging.getLogger("t"), None, future) is True
+    assert asked == [1] and shown == [] and js._gaming_override is False
+
+
+def test_prompt_errors_count_as_no(monkeypatch):
+    class Boom:
+        def __getattr__(self, name):
+            raise OSError("no user32")
+    import ctypes
+    monkeypatch.setattr(ctypes, "windll", Boom(), raising=False)
+    assert REAL_ASK_TO_START_NOW(1) is False

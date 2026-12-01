@@ -63,25 +63,101 @@ try:
 except ImportError:
     JOBSPY_AVAILABLE = False
 
+# -- Optional rich (live progress bar in the console) ---------------------------
+try:
+    from rich.console import Console
+    from rich.logging import RichHandler
+    from rich.progress import (Progress, SpinnerColumn, BarColumn, TextColumn,
+                               MofNCompleteColumn, TimeRemainingColumn)
+    RICH_AVAILABLE = True
+except ImportError:
+    RICH_AVAILABLE = False
+
 
 # =============================================================================
-# Logging
+# Logging and the on-screen view
 # =============================================================================
 
-def setup_logging(debug: bool = False) -> logging.Logger:
+def screen_console():
+    """A rich Console that draws on this process's console window. The scheduled run
+    redirects stdout to logs/scheduler.log and keeps its window hidden, so in that case
+    it writes to the window directly (CONOUT$); the window can then be shown on demand.
+    Returns None when there is no console or rich isn't installed."""
+    if not RICH_AVAILABLE:
+        return None
+    if sys.stdout.isatty():
+        return Console()
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import msvcrt
+        k32 = ctypes.windll.kernel32
+        if not k32.GetConsoleWindow():
+            return None
+        k32.SetConsoleOutputCP(65001)  # UTF-8, so Hebrew titles display
+        out = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+        handle = msvcrt.get_osfhandle(out.fileno())
+        mode = ctypes.c_uint32()
+        if k32.GetConsoleMode(handle, ctypes.byref(mode)):
+            k32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        return Console(file=out, force_terminal=True, legacy_windows=False)
+    except Exception:
+        return None
+
+
+def show_console() -> None:
+    """Make this process's (hidden) console window visible and bring it to the front."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE: shows a hidden or minimised window
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def make_progress_bar(screen):
+    """A progress bar pinned below the scrolling log lines, or None without a screen."""
+    if screen is None:
+        return None
+    # Kept under 80 columns, the width of a default console window.
+    return Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description:<22.22}"),
+        BarColumn(bar_width=15),
+        MofNCompleteColumn(),
+        TextColumn("{task.fields[saved]:>2} new jobs"),
+        TimeRemainingColumn(),
+        TextColumn("left"),
+        console=screen, refresh_per_second=2,
+        redirect_stdout=False, redirect_stderr=False,  # print() keeps going to stdout (the log)
+    )
+
+
+def setup_logging(debug: bool = False, screen=None) -> logging.Logger:
     Path("logs").mkdir(exist_ok=True)
     log_file = Path("logs") / f"job_scraper_{datetime.now().strftime('%Y%m%d')}.log"
+
+    handlers = [logging.FileHandler(log_file, encoding="utf-8")]
+    if screen is not None:
+        handlers.append(RichHandler(console=screen, show_path=False, markup=False,
+                                    log_time_format="%H:%M:%S"))
+    if screen is None or not sys.stdout.isatty():
+        handlers.append(logging.StreamHandler())  # plain lines (scheduler.log in scheduled runs)
 
     level = logging.DEBUG if debug else logging.INFO
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%H:%M:%S",
-        handlers=[
-            logging.FileHandler(log_file, encoding="utf-8"),
-            logging.StreamHandler(),
-        ],
+        handlers=handlers,
     )
+    if screen is not None:
+        handlers[1].setFormatter(logging.Formatter("%(message)s"))  # RichHandler adds time and level
     for noisy in [
         "urllib3", "selenium", "requests", "gspread", "undetected_chromedriver",
     ]:
@@ -1929,21 +2005,64 @@ def _unload_ollama_model(log: logging.Logger) -> None:
         log.debug("[pause] Could not unload model: %s", e)
 
 
+START_PROMPT_TIMEOUT = 300  # seconds the "start now?" box stays up before it counts as "no"
+_gaming_override = False    # set when the user chose to run despite a game; lasts for this run
+_status_hook = None         # set by main(): shows the pause on the progress bar
+
+
+def ask_to_start_now(timeout_s: int = START_PROMPT_TIMEOUT) -> bool:
+    """Ask in an always-on-top Windows message box whether to run now despite the game.
+    A message box rather than a notification, because Windows hides notifications while a
+    game runs. True only for Yes; No, closing it, the timeout or any error mean "wait"."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        flags = 0x4 | 0x20 | 0x10000 | 0x40000  # MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST
+        answer = ctypes.windll.user32.MessageBoxTimeoutW(
+            None,
+            "The scheduled job search is paused because a game is running.\n\n"
+            "Start it now? It may lower game performance.\n\n"
+            f"No answer within {timeout_s // 60} minutes means it keeps waiting.",
+            "Job Scraper", flags, 0, timeout_s * 1000)
+        return answer == 6  # IDYES
+    except Exception:
+        return False
+
+
+def _set_status(text):
+    if _status_hook:
+        _status_hook(text)
+
+
 def wait_while_gaming(log: logging.Logger, before_pause=None, deadline: datetime = None) -> bool:
-    """Block while a game is running, with the GPU freed. Returns False if the run's
-    deadline passes first, so the caller can end the run cleanly."""
-    if running_game() is None:
+    """Block while a game is running, with the GPU freed. Asks once per pause whether to
+    run anyway. Returns False if the run's deadline passes first, so the caller can end
+    the run cleanly."""
+    global _gaming_override
+    if _gaming_override or running_game() is None:
         return True
     log.info("[pause] A game is running -- pausing until it closes")  # game not named: logs stay generic
     if before_pause:
         before_pause()
+    _set_status("paused: game running -- waiting for an answer")
+    if ask_to_start_now():
+        _gaming_override = True
+        log.info("[pause] Starting anyway, as chosen in the prompt")
+        show_console()
+        _set_status(None)
+        return True
+    _set_status("paused: game running")
     _unload_ollama_model(log)
     paused_at = time.time()
-    while running_game() is not None:
-        if deadline is not None and datetime.now() >= deadline:
-            log.info("[pause] Game still running at the run's time limit -- ending this run")
-            return False
-        time.sleep(GAME_CHECK_INTERVAL)
+    try:
+        while running_game() is not None:
+            if deadline is not None and datetime.now() >= deadline:
+                log.info("[pause] Game still running at the run's time limit -- ending this run")
+                return False
+            time.sleep(GAME_CHECK_INTERVAL)
+    finally:
+        _set_status(None)
     log.info("[pause] Resuming after %d min", (time.time() - paused_at) // 60)
     return True
 
@@ -2010,10 +2129,13 @@ def main():
     parser.add_argument("--debug", action="store_true", help="Verbose debug output")
     parser.add_argument("--no-jobspy", action="store_true",
                         help="Skip Indeed/JobSpy search (run company URLs only)")
+    parser.add_argument("--no-progress", action="store_true",
+                        help="Plain log lines only, no live progress bar")
     args = parser.parse_args()
     deadline = datetime.now() + timedelta(minutes=RUN_DEADLINE_MINUTES)
 
-    log = setup_logging(args.debug)
+    screen = None if args.no_progress else screen_console()
+    log = setup_logging(args.debug, screen)
 
     # Kill any orphan Chrome/ChromeDriver processes from a previous interrupted run
     kill_orphan_chromes(log)
@@ -2114,7 +2236,10 @@ def main():
         urls = [u for u in urls if u not in feed_covered]
 
     all_urls = urls
-    run_state = load_run_state()
+    # Carried-over and resting pages belong to the regular list; a run on another
+    # --urls file neither uses nor overwrites them.
+    use_state = args.urls == parser.get_default("urls")
+    run_state = load_run_state() if use_state else {"skipped": [], "empty": {}}
     urls, resting = plan_urls(all_urls, run_state, start_time.date())
     carried = sum(u in set(run_state["skipped"]) for u in urls)
     if carried:
@@ -2144,7 +2269,21 @@ def main():
             save_jobs_to_tab(ws, all_new[tab][saved_upto[tab]:], tab, log)
             saved_upto[tab] = len(all_new[tab])
 
+    global _status_hook
+    bar = make_progress_bar(screen)
+    if bar:
+        page_task = bar.add_task("company pages", total=len(urls), saved=0)
+        current = {"label": "company pages"}
+        _status_hook = lambda text: bar.update(page_task, description=text or current["label"])
+        bar.start()
+
     for i, url in enumerate(urls, 1):
+        if bar:
+            current["label"] = extract_company_from_url(url)
+            bar.update(page_task, completed=i - 1, description=current["label"],
+                       saved=len(all_new[TAB_STUDENT]) + len(all_new[TAB_JUNIOR]))
+        if i > 1 and (i - 1) % 10 == 0:
+            save_pending()  # so closing the window mid-run loses at most a few pages' jobs
         if datetime.now() >= deadline or not wait_while_gaming(log, save_pending, deadline):
             remaining = urls[i - 1:]
             log.warning("[deadline] Ending the run before Task Scheduler's time limit -- %d URL(s) not reached",
@@ -2204,12 +2343,20 @@ def main():
         if i < len(urls):
             time.sleep(3)
 
+    if bar:
+        visited = sum(r["status"] not in ("SKIPPED", "RESTING") for r in url_results if r["url"] in set(urls))
+        bar.update(page_task, completed=visited, description="done",
+                   saved=len(all_new[TAB_STUDENT]) + len(all_new[TAB_JUNIOR]))
+        bar.stop()
+        _status_hook = None
+
     # -- 8. Save to Sheets -----------------------------------------------------
     save_pending()
-    try:
-        save_run_state(update_run_state(run_state, url_results, all_urls, start_time.date()))
-    except OSError as e:
-        log.warning("[state] Could not save run state: %s", e)
+    if use_state:
+        try:
+            save_run_state(update_run_state(run_state, url_results, all_urls, start_time.date()))
+        except OSError as e:
+            log.warning("[state] Could not save run state: %s", e)
 
     # -- 9. Summary ------------------------------------------------------------
     duration = datetime.now() - start_time
