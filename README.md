@@ -17,7 +17,7 @@ An unattended Python pipeline that collects junior and student software jobs in 
 1. **Collects** postings from three kinds of source: a curated list of career-page URLs (`company_urls.txt`), the Indeed and LinkedIn boards through [JobSpy](https://github.com/speedyapply/JobSpy), and JSON job feeds of career sites listed in the local config.
 2. **Reads platform data first**: when a career page runs on a hiring platform with public job data, the jobs are read from that data directly, with no scraping or AI step (see below).
 3. **Scrapes** every other career page with the cheapest method that works, escalating only when needed.
-4. **Extracts** title, location, description, qualifications, date posted and job URL from the page text with a local Ollama model (`qwen2.5:7b` by default), calling its HTTP API.
+4. **Extracts** title, location, description, qualifications and date posted from the page text with a local Ollama model (`qwen2.5:7b` by default), calling its HTTP API, then takes each job's own link from the page's HTML.
 5. **Filters**: software roles only (English and Hebrew keywords), Israeli locations only, seniors and leads rejected, old postings dropped.
 6. **Deduplicates** against everything already in the sheet.
 7. **Writes** new rows to two tabs, `Student_Jobs` and `Junior_Jobs`, inserted at the top so each tab reads newest to oldest.
@@ -47,21 +47,32 @@ This gives exact titles, locations, dates and per-job links, and skips the AI st
 A DNS pre-check skips hosts that no longer resolve, and LinkedIn career pages are skipped outright because they block headless clients.
 
 ### LLM extraction
+- The page text keeps its line structure (one line per heading, list item, table cell and so on), so a job's title, location and date reach the model as separate lines. Flattened into one line, the model glued them together ("Software Engineer Karmiel (On-site)"), which broke both the title and the duplicate check. The prompt also asks for the title alone.
 - The prompt forbids inventing jobs, and the answer is constrained to a JSON schema of the job fields (Ollama structured outputs), so field names and types can't drift.
-- Long pages are split into overlapping chunks (8000 characters, 400 overlap, at most 4 chunks) because a 7B model extracts poorly from very long input. Results are merged and deduplicated by title and URL.
+- Long pages are split, between lines, into overlapping chunks (8000 characters, 400 overlap, at most 4 chunks) because a 7B model extracts poorly from very long input. Results are merged and deduplicated by title and URL.
 - If the JSON comes back truncated, the call is retried with a larger token budget (`num_predict` 2048 to 4096). If it is still cut off, the jobs written out in full before the cut are kept instead of discarding the whole chunk. If the server rejects `format=json`, it retries without it. Markdown fences and trailing commas, both common LLM mistakes, are stripped before parsing.
 - Prompt text that leaks into a field (for example "N/A if not found") is detected and blanked.
+
+### Per-job links
+The model reads text, so it can't see where links point: it used to return the listing page's URL for every job, and sometimes made a link up. Its URL is now never used. Each job's link is taken from the page's HTML, and only when exactly one link clearly belongs to that job:
+1. a link whose text shows the job's title (a longer title that contains it, such as "Senior QA Engineer" for "QA Engineer", doesn't count), or
+2. the title shown in a card: the nearest block around it that holds no other job's title, and holds exactly one link that appears nowhere else on the page.
+
+When that isn't certain (two postings with the same title, a card with several links, a title the model reworded, a page with no job links at all), the job keeps the listing page's URL. A wrong link is worse than none. Relative links resolve against the address the page actually loaded from, after redirects. On 17 real career pages this linked 62 of 95 jobs, all checked correct; most of the rest were on pages whose jobs have no links of their own.
 
 ### Filtering and deduplication
 - **Role**: keyword match on the title (English and Hebrew); titles with student/intern words go to `Student_Jobs`, senior/lead/principal/manager/architect titles are rejected, everything else goes to `Junior_Jobs`.
 - **Location**: Israeli city list, "Israel"/"ישראל", or an ISO `, IL` suffix. A few Israel-only sources skip the check, since the model often returns no location for them.
 - **Dates**: some ATS pages only show "Posted 3 Days Ago", which models tend to copy verbatim. `normalize_date_posted()` resolves it against the scrape timestamp, and falls back to `N/A` for "30+ Days Ago" instead of writing a misleadingly precise date.
-- **Dedup key**: MD5 of the lower-cased, punctuation-stripped title + company + location (Unicode-aware, so Hebrew titles stay distinct). IDs are recomputed from the sheet each run, so there is no separate state file.
+- **Dedup keys**: a job is a duplicate if either key is already in the sheet. IDs are recomputed from the sheet each run, so there is no separate state file.
+  - MD5 of the lower-cased, punctuation-stripped title + company + place (Unicode-aware, so Hebrew titles stay distinct). The place ignores country and work-mode words, since the model words the same place differently from run to run: "Yokneam Ilit, Israel. On-site" and "Yokneam Illit (On-site)" are one place.
+  - For a job with its own link: the title + that link, whatever the location says. The listing page's URL is never used as a key, because one listing can show the same title for two cities.
 
 ### Reliability for unattended runs
 - **Pinned browser**: Chrome and ChromeDriver come from [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) binaries in `chrome/` (see `chrome/README.md`), so a silent browser auto-update cannot break an overnight run. The pinned binary's major version is passed to `undetected-chromedriver` explicitly, because its auto-detection falls back to a stale default for a portable Chrome.
 - **Process cleanup**: each browser session runs inside a context manager that tries a graceful `driver.quit()`, force-kills the driver's process tree by PID if it survives, and then runs a blanket `taskkill` sweep, because Chrome's crashpad handler can outlive a clean quit. Orphans from an interrupted previous run are also killed at startup.
 - **Rate limits**: Google Sheets writes are batched and retried on HTTP 429.
+- **Error pages**: a short page showing a server or firewall error (for example a "502 Hosting Server Connect Timeout" page served to the browser) is treated as a failed load and moves on to the next scraping tier, instead of being read as a page with no jobs, which could wrongly rest it.
 - **Gaming pause**: while one of your games is running, the run saves what it has, unloads the Ollama model to free the GPU, and resumes when the game closes. Games are recognised by process name: the executables in your Steam, GOG and Epic install folders (found through the stores' own settings) plus anything listed in a local, git-ignored `games.txt`. Launchers, clients, crash handlers and installers don't count. The log only says that a game is running, never which.
 - **Start anyway**: when a run pauses for a game, an always-on-top Windows message box asks whether to start now. Yes runs it immediately and shows its console window. No, or no answer within 5 minutes, keeps the normal pause. It's a message box because Windows holds back notifications while a game is running.
 - **Live view**: the console shows a progress bar (pages done, new jobs, time left) pinned under the scrolling log, built with [rich](https://github.com/Textualize/rich). Scheduled runs send their output to a log file and keep the window hidden, so the view is drawn straight into the console window, ready if the window is shown; the log files stay plain text. `--no-progress` turns it off.
@@ -115,7 +126,7 @@ pip install -r requirements-dev.txt
 pytest tests
 ```
 
-The suite covers the pure logic offline: date normalization, the dedup key (including a Hebrew-title regression), role and location classification, text cleaning, company-name extraction, chunking, AI-response parsing (including the truncation retry and salvage, against a faked Ollama response), the whole `filter_jobs` pipeline, every platform feed adapter against faked platform responses, feed detection (including numbers that only look like Comeet IDs), game detection, the pause and run deadline, and the run report. Live scraping, the live Ollama server and Sheets need live services and are not unit-tested; their health shows up in the debug report instead.
+The suite covers the pure logic offline: date normalization, the dedup key (including a Hebrew-title regression), role and location classification, text cleaning, company-name extraction, chunking, AI-response parsing (including the truncation retry and salvage, against a faked Ollama response), the whole `filter_jobs` pipeline, per-job link matching (including the cases where it must not guess), the line-structured page text, error pages, the dedup keys, every platform feed adapter against faked platform responses, feed detection (including numbers that only look like Comeet IDs), game detection, the pause and run deadline, and the run report. Live scraping, the live Ollama server and Sheets need live services and are not unit-tested; their health shows up in the debug report instead.
 
 ## Limitations
 - Windows-oriented: pinned `win64` Chrome binaries, `taskkill` cleanup, and the game check (process list, store folders from the registry) use Windows APIs.

@@ -24,15 +24,16 @@ import traceback
 import argparse
 import subprocess
 import signal
+import unicodedata
 from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urldefrag, urljoin, urlparse
 
 import requests
 import gspread
-from bs4 import BeautifulSoup, Comment
+from bs4 import BeautifulSoup, Comment, NavigableString
 
 import job_feeds
 
@@ -474,18 +475,24 @@ ATS_PATH_DOMAINS = {
 # Text / content helpers
 # =============================================================================
 
-def clean_text(text: str) -> str:
-    if not text:
-        return ""
-    text = html.unescape(text)
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
-
-
 def is_cloudflare_page(text: str) -> bool:
     lowered = text.lower()
     return sum(1 for m in CLOUDFLARE_MARKERS if m in lowered) >= 2
+
+
+# A server or firewall error shown as a normal page (for example Sucuri's "502
+# Hosting Server Connect Timeout", served with status 200 to a browser). Without
+# this check it reads as a page with no jobs, which can wrongly rest the page.
+_ERROR_PAGE_RE = re.compile(
+    r"bad gateway|gateway time-?out|service (temporarily )?unavailable|internal server error"
+    r"|connect(ion)? timeout|origin server|web server is down|website firewall",
+    re.IGNORECASE,
+)
+ERROR_PAGE_MAX_CHARS = 2000   # real career pages are longer; error pages are short
+
+
+def is_error_page(text: str) -> bool:
+    return len(text) < ERROR_PAGE_MAX_CHARS and bool(_ERROR_PAGE_RE.search(text))
 
 
 # Fragments that indicate the AI leaked prompt instructions into a field value
@@ -518,22 +525,65 @@ def clean_field(value: str, field_name: str = "") -> str:
     return value.strip() or "N/A"
 
 
+# Elements that start a new line in the page text. Keeping the lines lets the AI
+# tell a job title from the location and date printed next to it; flattened into
+# one line, it glued them together ("Software Engineer Karmiel (On-site)").
+_BLOCK_TAGS = ["p", "div", "li", "ul", "ol", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6",
+               "section", "article", "br", "dt", "dd", "table", "header", "main", "form", "label", "button"]
+
+
+def clean_lines(text: str) -> str:
+    """Unescape and drop HTML comments; collapse spaces within each line and drop blank lines."""
+    if not text:
+        return ""
+    text = html.unescape(text)
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+    lines = (re.sub(r"[^\S\n]+", " ", line).strip() for line in text.split("\n"))
+    return "\n".join(line for line in lines if line)
+
+
 def extract_visible_text(soup: BeautifulSoup) -> str:
     for tag in soup(["script", "style", "nav", "header", "footer", "aside", "noscript"]):
         tag.decompose()
     for comment in soup.find_all(string=lambda t: isinstance(t, Comment)):
         comment.extract()
-    return clean_text(soup.get_text(separator=" "))
+    for tag in soup.find_all(_BLOCK_TAGS):
+        tag.insert_before(NavigableString("\n"))
+        tag.insert_after(NavigableString("\n"))
+    return clean_lines(soup.get_text(separator=" "))
+
+
+# Words that only restate the country or work mode. The AI words the same place
+# differently from run to run ("Yokneam Ilit, Israel. On-site", "Yokneam Ilit
+# (On-site)"), so these are left out of the dedup key.
+_LOCATION_NOISE_RE = re.compile(r"\b(israel|il|isr|on site|onsite|hybrid|district)\b|ישראל")
+
+
+def _norm_words(text: str) -> str:
+    """Case- and punctuation-insensitive form of a text, words separated by single spaces."""
+    return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", text or "").casefold()).strip()
+
+
+def location_key(location: str) -> str:
+    """The place in a location string, without the country or work-mode words around it."""
+    words = _norm_words(location).replace("illit", "ilit")
+    return re.sub(r"\s+", "", _LOCATION_NOISE_RE.sub(" ", words))
 
 
 def create_job_id(title: str, company: str, location: str) -> str:
     """MD5-based dedup key."""
-    raw = f"{title}_{company}_{location}".lower().strip()
+    raw = f"{title}_{company}_{location_key(location)}".lower().strip()
     # \w keeps Hebrew letters; [a-z0-9] used to erase them, so every Hebrew-titled
     # job at the same company+location collapsed into one ID. IDs are recomputed
     # from the sheet each run, so changing this doesn't orphan existing rows.
     raw = re.sub(r"[^\w]", "", raw)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def job_link_id(title: str, url: str) -> str:
+    """Second dedup key for jobs with their own link: the same title at the same
+    link is the same job, however the AI worded its location."""
+    return "link:" + hashlib.md5(f"{_norm_words(title)}|{url.strip().rstrip('/')}".encode("utf-8")).hexdigest()
 
 
 def extract_company_from_url(url: str) -> str:
@@ -833,7 +883,11 @@ def scrape_with_requests(url: str, log: logging.Logger):
                 log.warning("[requests] Cloudflare detected -- escalating")
                 return None, None, None
             soup = BeautifulSoup(resp.text, "html.parser")
+            note_page_address(soup, str(getattr(resp, "url", "") or url))
             text = extract_visible_text(soup)
+            if is_error_page(text):
+                log.warning("[requests] Got a server error page -- escalating")
+                return None, None, None
             log.debug("[requests] OK -- %d chars", len(text))
             return text, soup, None
         except Exception as e:
@@ -1040,7 +1094,11 @@ def scrape_with_selenium(url: str, log: logging.Logger):
             return None, None
 
         soup = BeautifulSoup(page_html, "html.parser")
+        note_page_address(soup, driver.current_url or url)
         text = extract_visible_text(soup)
+        if is_error_page(text):
+            log.warning("[selenium] Got a server error page -- escalating")
+            return None, None
         log.debug("[selenium] OK -- %d chars", len(text))
         return text, soup
 
@@ -1068,7 +1126,11 @@ def scrape_with_uc(url: str, log: logging.Logger):
             return None, None
 
         soup = BeautifulSoup(page_html, "html.parser")
+        note_page_address(soup, driver.current_url or url)
         text = extract_visible_text(soup)
+        if is_error_page(text):
+            log.warning("[uc] Got a server error page -- giving up")
+            return None, None
         log.debug("[uc] OK -- %d chars", len(text))
         return text, soup
 
@@ -1151,6 +1213,7 @@ Rules:
 - Include ONLY roles based in Israel or with Israeli cities mentioned.
 - If you find no qualifying jobs, return {{"jobs": []}}
 - For Israeli locations, use common English spellings (Tel Aviv, Haifa, Beer Sheva, Herzliya, Raanana, Netanya, Petah Tikva).
+- "title" is the job title only: no location, date, company name or department.
 - Do NOT invent jobs that are not clearly listed in the content.
 - Output ONLY the JSON object.
 """
@@ -1183,7 +1246,10 @@ def _split_content(content: str) -> list:
     while start < len(content) and len(chunks) < MAX_CHUNKS:
         end = min(start + CHUNK_SIZE, len(content))
         if end < len(content):
-            cut = content.rfind(" ", start + CHUNK_SIZE // 2, end)
+            # cut between lines (each listing line stays whole), else between words
+            cut = content.rfind("\n", start + CHUNK_SIZE // 2, end)
+            if cut == -1:
+                cut = content.rfind(" ", start + CHUNK_SIZE // 2, end)
             if cut != -1:
                 end = cut
         chunks.append(content[start:end])
@@ -1337,6 +1403,126 @@ def _salvage_complete_jobs(raw: str) -> list:
         if isinstance(obj, dict):
             jobs.append(obj)
     return jobs
+
+
+# =============================================================================
+# Per-job links for scraped pages
+# =============================================================================
+# The AI reads a page as text, so it never sees where links point: it returned the
+# listing page's URL, and sometimes made one up. Each job's own link is taken from
+# the page's HTML instead, and only when exactly one link clearly belongs to that
+# job. Otherwise the job keeps the listing page's URL: a wrong link is worse than none.
+
+_SKIP_HREF_RE = re.compile(r"^(#(?![/!])|mailto:|tel:|javascript:)", re.IGNORECASE)
+LINK_CARD_MAX_LEVELS = 6   # how far up from a job's title to look for the card that holds its link
+
+
+def _absolute_link(href: str, base_url: str) -> str:
+    """Absolute form of a link, without its #fragment unless that is an app route (#/jobs/1)."""
+    url, fragment = urldefrag(urljoin(base_url, href.strip()))
+    return f"{url}#{fragment}" if fragment.startswith(("/", "!")) else url
+
+
+def note_page_address(soup: BeautifulSoup, address: str) -> None:
+    """Record the address a page was loaded from (after redirects) as its <base>, so
+    relative links on it resolve to where they really point."""
+    if soup is None or not address:
+        return
+    base = soup.find("base", href=True)
+    if base is not None:
+        base["href"] = urljoin(address, base["href"])
+    else:
+        soup.insert(0, soup.new_tag("base", href=address))
+
+
+def page_links(root, base_url: str, page_url: str) -> list:
+    """(absolute url, link text in _norm_words form) for each link under root that leads off the page."""
+    here = {_absolute_link(u, base_url).rstrip("/") for u in (page_url, base_url)}
+    links = []
+    for a in root.find_all("a", href=True):
+        href = a["href"].strip()
+        if not href or _SKIP_HREF_RE.match(href):
+            continue
+        url = _absolute_link(href, base_url)
+        if url.rstrip("/") not in here:
+            links.append((url, _norm_words(a.get_text(" "))))
+    return links
+
+
+def _title_elements(soup: BeautifulSoup) -> dict:
+    """Map each short element text (in _norm_words form) to the innermost elements showing exactly it."""
+    index = {}
+    for el in soup.find_all(True):
+        text = _norm_words(el.get_text(" "))
+        if 3 <= len(text) <= 200:
+            index.setdefault(text, []).append(el)
+    for text, els in index.items():
+        if len(els) > 1:   # drop wrappers whose only content is an inner element with the same text
+            index[text] = [e for e in els if not any(o is not e and any(p is e for p in o.parents) for o in els)]
+    return index
+
+
+def _match_job_link(title: str, titles: list, soup, links: list, link_counts: Counter,
+                    base_url: str, page_url: str, title_index) -> str | None:
+    """The one link on the page that belongs to this job title, or None when that isn't certain."""
+    if len(title) < 3:
+        return None
+    others = [t for t in titles if t and t != title]
+    longer = [t for t in others if f" {title} " in f" {t} "]   # other titles that contain this one
+    # 1. a link whose text shows this title (and not a longer title that contains it)
+    found = {url for url, text in links
+             if f" {title} " in f" {text} " and not any(f" {t} " in f" {text} " for t in longer)}
+    if found:
+        return found.pop() if len(found) == 1 else None   # two postings with one title: can't tell them apart
+    # 2. the title shown by itself in a card: the one link only that card has
+    nodes = title_index().get(title, [])
+    if len(nodes) != 1:
+        return None
+    node = nodes[0]
+    for _ in range(LINK_CARD_MAX_LEVELS):
+        node = node.parent
+        if node is None:
+            break
+        text = f" {_norm_words(node.get_text(' '))} "
+        if any(f" {t} " in text for t in others):
+            return None   # reached a block that also holds another job
+        inside = Counter(url for url, _ in page_links(node, base_url, page_url))
+        own = {url for url, n in inside.items() if n == link_counts[url]}
+        if own:
+            # exactly one link, found nowhere else on the page; a card that also holds a
+            # link shown elsewhere may have its real link there and a stray one here
+            return own.pop() if len(own) == 1 and len(inside) == 1 else None
+    return None
+
+
+def assign_job_links(jobs: list, soup, page_url: str) -> int:
+    """Set each scraped job's url to its own link on the page when one clearly belongs
+    to it, otherwise to the listing page. Returns how many got their own link."""
+    for job in jobs:
+        job["url"] = page_url   # the AI couldn't see any link, so its own guess is never kept
+    if soup is None or not jobs:
+        return 0
+    base = soup.find("base", href=True)
+    base_url = urljoin(page_url, base["href"]) if base is not None else page_url
+    links = page_links(soup, base_url, page_url)
+    if not links:
+        return 0
+    link_counts = Counter(url for url, _ in links)
+    titles = [_norm_words(str(job.get("title", ""))) for job in jobs]
+    cache = {}
+
+    def title_index():   # built only if some title needs it: it reads every element's text
+        if "index" not in cache:
+            cache["index"] = _title_elements(soup)
+        return cache["index"]
+
+    linked = 0
+    for job, title in zip(jobs, titles):
+        url = _match_job_link(title, titles, soup, links, link_counts, base_url, page_url, title_index)
+        if url:
+            job["url"] = url
+            linked += 1
+    return linked
 
 
 # =============================================================================
@@ -1530,7 +1716,10 @@ def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: 
             continue
 
         job_id = create_job_id(title, company, location)
-        if job_id in existing_ids:
+        job_url = str(job.get("url", "")).strip()
+        own_link = job_url.startswith("http") and job_url.rstrip("/") != source_url.strip().rstrip("/")
+        link_id = job_link_id(title, job_url) if own_link else None
+        if job_id in existing_ids or link_id in existing_ids:
             log.debug("[filter] Duplicate: %s @ %s", title, company)
             skipped["dup"] += 1
             continue
@@ -1548,6 +1737,8 @@ def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: 
                 continue
 
         existing_ids.add(job_id)
+        if link_id:
+            existing_ids.add(link_id)
 
         results[tab].append({
             "date_posted":    date_posted or "N/A",
@@ -1735,13 +1926,15 @@ def _format_data_row(ws, row_number: int, log: logging.Logger):
 def load_existing_ids(worksheets: dict, log: logging.Logger) -> set:
     """
     Load existing job IDs from both tabs to prevent duplicates.
-    Reads Title (col 4), Company (col 3), Location (col 7) -- 1-based.
+    Reads Title (col 4), Company (col 3), Location (col 7) -- 1-based -- and,
+    for the second key, the URL (col 8).
     """
     existing = set()
     col_map = {
         "title":    SHEET_COLUMNS.index("Job Title") + 1,
         "company":  SHEET_COLUMNS.index("Company") + 1,
         "location": SHEET_COLUMNS.index("Location") + 1,
+        "url":      SHEET_COLUMNS.index("URL") + 1,
     }
     for tab_name, ws in worksheets.items():
         try:
@@ -1750,8 +1943,11 @@ def load_existing_ids(worksheets: dict, log: logging.Logger) -> set:
                 title    = row[col_map["title"] - 1]    if len(row) >= col_map["title"]    else ""
                 company  = row[col_map["company"] - 1]  if len(row) >= col_map["company"]  else ""
                 location = row[col_map["location"] - 1] if len(row) >= col_map["location"] else ""
+                url      = row[col_map["url"] - 1]      if len(row) >= col_map["url"]      else ""
                 if title and company:
                     existing.add(create_job_id(title, company, location))
+                if title and url.startswith("http"):
+                    existing.add(job_link_id(title, url))
         except Exception as e:
             log.warning("[sheets] Could not load existing jobs from %s: %s", tab_name, e)
     log.info("[sheets] Loaded %d existing job IDs", len(existing))
@@ -2311,6 +2507,14 @@ def main():
                     url_results.append({"url": url, "status": "FAILED", "jobs_found": 0, "jobs_saved": 0})
                     continue
                 raw_jobs = call_ollama(text, company, url, log)
+                if raw_jobs:
+                    try:
+                        linked = assign_job_links(raw_jobs, soup, url)
+                        log.info("  [links] %d of %d job(s) have their own link", linked, len(raw_jobs))
+                    except Exception as e:   # never lose the jobs over a link
+                        log.warning("  [links] Could not read the page's links: %s", e)
+                        for job in raw_jobs:
+                            job["url"] = url
 
             if not raw_jobs:
                 log.info("  No jobs extracted from this page")

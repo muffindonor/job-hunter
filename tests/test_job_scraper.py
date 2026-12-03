@@ -156,8 +156,8 @@ def test_clean_field_blanks_prompt_leakage_and_keeps_real_text():
     assert js.clean_field("") == "N/A"
 
 
-def test_clean_text_unescapes_and_collapses_whitespace():
-    assert js.clean_text("A&amp;B   <!-- hidden -->  C\n\nD") == "A&B C D"
+def test_clean_lines_unescapes_and_collapses_whitespace_within_lines():
+    assert js.clean_lines("A&amp;B   <!-- hidden -->  C\n \n\tD ") == "A&B C\nD"
 
 
 # -- company names from URLs --------------------------------------------------
