@@ -49,16 +49,18 @@ A DNS pre-check skips hosts that no longer resolve, and LinkedIn career pages ar
 ### LLM extraction
 - The page text keeps its line structure (one line per heading, list item, table cell and so on), so a job's title, location and date reach the model as separate lines. Flattened into one line, the model glued them together ("Software Engineer Karmiel (On-site)"), which broke both the title and the duplicate check. The prompt also asks for the title alone.
 - The prompt forbids inventing jobs, and the answer is constrained to a JSON schema of the job fields (Ollama structured outputs), so field names and types can't drift.
-- Long pages are split, between lines, into overlapping chunks (8000 characters, 400 overlap, at most 4 chunks) because a 7B model extracts poorly from very long input. Results are merged and deduplicated by title and URL.
+- Long pages are split, between lines, into overlapping chunks (8000 characters, 400 overlap, at most 4 chunks) because a 7B model extracts poorly from very long input. Results are merged and deduplicated by title and job number.
 - If the JSON comes back truncated, the call is retried with a larger token budget (`num_predict` 2048 to 4096). If it is still cut off, the jobs written out in full before the cut are kept instead of discarding the whole chunk. If the server rejects `format=json`, it retries without it. Markdown fences and trailing commas, both common LLM mistakes, are stripped before parsing.
 - Prompt text that leaks into a field (for example "N/A if not found") is detected and blanked.
 
 ### Per-job links
 The model reads text, so it can't see where links point: it used to return the listing page's URL for every job, and sometimes made a link up. Its URL is now never used. Each job's link is taken from the page's HTML, and only when exactly one link clearly belongs to that job:
 1. a link whose text shows the job's title (a longer title that contains it, such as "Senior QA Engineer" for "QA Engineer", doesn't count), or
-2. the title shown in a card: the nearest block around it that holds no other job's title, and holds exactly one link that appears nowhere else on the page.
+2. the title shown in a card: the nearest block around it that holds exactly one link, appearing nowhere else on the page. The block must not hold another job's title element. A title merely mentioned in a description doesn't count.
 
-When that isn't certain (two postings with the same title, a card with several links, a title the model reworded, a page with no job links at all), the job keeps the listing page's URL. A wrong link is worse than none. Relative links resolve against the address the page actually loaded from, after redirects. On 17 real career pages this linked 62 of 95 jobs, all checked correct; most of the rest were on pages whose jobs have no links of their own.
+When several cards show the same title (staffing agencies often list two "SAP FI Consultant" openings), the job's number picks the card. The model copies the number shown with each job ("Job No. 48213"), and the card must show that number as a whole token.
+
+When that isn't certain (same-titled postings without a number, a card with several links, a title the model reworded, a page with no job links at all), the job keeps the listing page's URL. A wrong link is worse than none. Relative links resolve against the address the page actually loaded from, after redirects. On 17 real career pages this linked 62 of 95 jobs, all checked correct; most of the rest were on pages whose jobs have no links of their own. On a 240-job staffing-agency listing it links 235, all correct. Before the job numbers and the stricter card check, it linked 136.
 
 ### Filtering and deduplication
 - **Role**: keyword match on the title (English and Hebrew); titles with student/intern words go to `Student_Jobs`, senior/lead/principal/manager/architect titles are rejected, everything else goes to `Junior_Jobs`.
@@ -67,6 +69,7 @@ When that isn't certain (two postings with the same title, a card with several l
 - **Dedup keys**: a job is a duplicate if either key is already in the sheet. IDs are recomputed from the sheet each run, so there is no separate state file.
   - MD5 of the lower-cased, punctuation-stripped title + company + place (Unicode-aware, so Hebrew titles stay distinct). The place ignores country and work-mode words, since the model words the same place differently from run to run: "Yokneam Ilit, Israel. On-site" and "Yokneam Illit (On-site)" are one place.
   - For a job with its own link: the title + that link, whatever the location says. The listing page's URL is never used as a key, because one listing can show the same title for two cities.
+  - Two jobs on one listing page in the same run, each with a link of its own, are two jobs even when title, company and place match. A job already saved, or found on another site, stays a duplicate under a new link.
 
 ### Reliability for unattended runs
 - **Pinned browser**: Chrome and ChromeDriver come from [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) binaries in `chrome/` (see `chrome/README.md`), so a silent browser auto-update cannot break an overnight run. The pinned binary's major version is passed to `undetected-chromedriver` explicitly, because its auto-detection falls back to a stale default for a portable Chrome.

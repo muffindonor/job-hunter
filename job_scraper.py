@@ -1203,7 +1203,7 @@ Return ONLY a valid JSON object in this exact format -- no preamble, no markdown
       "description": "1-2 sentence summary of what the role involves.",
       "qualifications": "Key requirements comma-separated. 'N/A' if not found.",
       "date_posted": "Date in YYYY-MM-DD format if listed, otherwise 'N/A'",
-      "url": "Direct link to this specific job if available, otherwise use the source URL"
+      "ref": "The job's reference/ID number exactly as shown (e.g. 12345 from 'Job No. 12345'). 'N/A' if none."
     }}
   ]
 }}
@@ -1224,7 +1224,9 @@ Rules:
 # at the size num_ctx=12288 was sized for.
 # Ollama constrains generation to this shape, so field names and types can't
 # drift (the prompt still explains what each field means).
-_JOB_FIELDS = ("title", "location", "description", "qualifications", "date_posted", "url")
+# "ref" (the job's number on the page) only tells same-titled postings apart; the
+# job's link is read from the page's HTML afterwards (see assign_job_links).
+_JOB_FIELDS = ("title", "location", "description", "qualifications", "date_posted", "ref")
 JOB_LIST_SCHEMA = {
     "type": "object",
     "properties": {"jobs": {"type": "array", "items": {
@@ -1271,7 +1273,7 @@ def call_ollama(content: str, company: str, url: str, log: logging.Logger):
     jobs, seen = [], set()
     for chunk in chunks:
         for job in _call_ollama_once(chunk, company, url, log):
-            key = (str(job.get("title", "")).strip().lower(), str(job.get("url", "")).strip())
+            key = (str(job.get("title", "")).strip().lower(), _job_ref(job.get("ref")))
             if key not in seen:
                 seen.add(key)
                 jobs.append(job)
@@ -1462,9 +1464,47 @@ def _title_elements(soup: BeautifulSoup) -> dict:
     return index
 
 
-def _match_job_link(title: str, titles: list, soup, links: list, link_counts: Counter,
-                    base_url: str, page_url: str, title_index) -> str | None:
-    """The one link on the page that belongs to this job title, or None when that isn't certain."""
+_REF_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*")
+
+
+def _job_ref(value) -> str | None:
+    """The job number the AI copied from the page (the longest token with a digit), or None."""
+    tokens = [t for t in _REF_TOKEN_RE.findall(str(value or "")) if len(t) >= 3]
+    return max(tokens, key=len).casefold() if tokens else None
+
+
+def _shows_ref(node, ref: str) -> bool:
+    """Whether the block shows the job number as a whole token."""
+    return re.search(rf"(?<![\w-]){re.escape(ref)}(?![\w-])", node.get_text(" ").casefold()) is not None
+
+
+def _card_link(start, title_ids: set, unplaced: list, base_url: str, page_url: str,
+               link_counts: Counter):
+    """(link, card) for the card around a title element, or (None, None). Climbs until a
+    block holds links; stops first at a block that holds another job's title."""
+    node = start
+    for _ in range(LINK_CARD_MAX_LEVELS):
+        node = node.parent
+        if node is None:
+            break
+        if any(id(d) in title_ids and d is not start for d in node.descendants):
+            break   # reached a block that also holds another job
+        if unplaced:   # titles the page doesn't show as an element of their own: look for their text
+            text = f" {_norm_words(node.get_text(' '))} "
+            if any(f" {t} " in text for t in unplaced):
+                break
+        inside = Counter(url for url, _ in page_links(node, base_url, page_url))
+        own = {url for url, n in inside.items() if n == link_counts[url]}
+        if own:
+            # exactly one link, found nowhere else on the page; a card that also holds a
+            # link shown elsewhere may have its real link there and a stray one here
+            return (own.pop() if len(own) == 1 and len(inside) == 1 else None), node
+    return None, None
+
+
+def _match_job_link(title: str, ref: str | None, titles: list, links: list, link_counts: Counter,
+                    base_url: str, page_url: str, title_index, title_ids) -> str | None:
+    """The one link on the page that belongs to this job, or None when that isn't certain."""
     if len(title) < 3:
         return None
     others = [t for t in titles if t and t != title]
@@ -1472,34 +1512,30 @@ def _match_job_link(title: str, titles: list, soup, links: list, link_counts: Co
     # 1. a link whose text shows this title (and not a longer title that contains it)
     found = {url for url, text in links
              if f" {title} " in f" {text} " and not any(f" {t} " in f" {text} " for t in longer)}
-    if found:
-        return found.pop() if len(found) == 1 else None   # two postings with one title: can't tell them apart
-    # 2. the title shown by itself in a card: the one link only that card has
-    nodes = title_index().get(title, [])
-    if len(nodes) != 1:
+    if len(found) == 1:
+        return found.pop()
+    if found and ref is None:
+        return None   # two postings with one title and no job number: can't tell them apart
+    # 2. the title shown by itself in a card: the one link only that card has. When
+    #    several cards show the title, the job number picks the card.
+    index = title_index()
+    nodes = index.get(title, [])
+    if not nodes or (len(nodes) > 1 and ref is None):
         return None
-    node = nodes[0]
-    for _ in range(LINK_CARD_MAX_LEVELS):
-        node = node.parent
-        if node is None:
-            break
-        text = f" {_norm_words(node.get_text(' '))} "
-        if any(f" {t} " in text for t in others):
-            return None   # reached a block that also holds another job
-        inside = Counter(url for url, _ in page_links(node, base_url, page_url))
-        own = {url for url, n in inside.items() if n == link_counts[url]}
-        if own:
-            # exactly one link, found nowhere else on the page; a card that also holds a
-            # link shown elsewhere may have its real link there and a stray one here
-            return own.pop() if len(own) == 1 and len(inside) == 1 else None
-    return None
+    unplaced = [t for t in others if t not in index]
+    found = set()
+    for node in nodes:
+        url, card = _card_link(node, title_ids(), unplaced, base_url, page_url, link_counts)
+        if url and (len(nodes) == 1 or _shows_ref(card, ref)):
+            found.add(url)
+    return found.pop() if len(found) == 1 else None
 
 
 def assign_job_links(jobs: list, soup, page_url: str) -> int:
     """Set each scraped job's url to its own link on the page when one clearly belongs
     to it, otherwise to the listing page. Returns how many got their own link."""
     for job in jobs:
-        job["url"] = page_url   # the AI couldn't see any link, so its own guess is never kept
+        job["url"] = page_url   # the AI never sees the page's links, so the listing is the safe default
     if soup is None or not jobs:
         return 0
     base = soup.find("base", href=True)
@@ -1516,9 +1552,16 @@ def assign_job_links(jobs: list, soup, page_url: str) -> int:
             cache["index"] = _title_elements(soup)
         return cache["index"]
 
+    def title_ids():     # every element that shows one of the jobs' titles
+        if "ids" not in cache:
+            index = title_index()
+            cache["ids"] = {id(el) for t in set(titles) for el in index.get(t, [])}
+        return cache["ids"]
+
     linked = 0
     for job, title in zip(jobs, titles):
-        url = _match_job_link(title, titles, soup, links, link_counts, base_url, page_url, title_index)
+        url = _match_job_link(title, _job_ref(job.get("ref")), titles, links, link_counts,
+                              base_url, page_url, title_index, title_ids)
         if url:
             job["url"] = url
             linked += 1
@@ -1719,7 +1762,13 @@ def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: 
         job_url = str(job.get("url", "")).strip()
         own_link = job_url.startswith("http") and job_url.rstrip("/") != source_url.strip().rstrip("/")
         link_id = job_link_id(title, job_url) if own_link else None
-        if job_id in existing_ids or link_id in existing_ids:
+        # Same title, company and place but each with a link of its own, both listed on
+        # this page in this run (a staffing agency's two "SAP FI Consultant" openings):
+        # two jobs. Rows from earlier runs or other sites have no such mark, so a job
+        # also posted elsewhere stays a duplicate.
+        twin_mark = f"own:{source_url.strip()}|{job_id}" if own_link and source_url.strip() else None
+        twin = twin_mark in existing_ids
+        if link_id in existing_ids or (job_id in existing_ids and not twin):
             log.debug("[filter] Duplicate: %s @ %s", title, company)
             skipped["dup"] += 1
             continue
@@ -1736,6 +1785,8 @@ def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: 
                 skipped["hollow"] += 1
                 continue
 
+        if twin_mark and job_id not in existing_ids:
+            existing_ids.add(twin_mark)   # first saved this run from this page, with its own link
         existing_ids.add(job_id)
         if link_id:
             existing_ids.add(link_id)

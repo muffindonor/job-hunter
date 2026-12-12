@@ -100,6 +100,60 @@ def test_a_card_never_reaches_into_a_neighbours_card():
     assert _links(body, ["QA Engineer", "Backend Developer"]) == [PAGE, "https://careers.example.com/jobs/2"]
 
 
+def test_a_neighbour_shown_under_a_reworded_title_still_stops_the_climb():
+    # the AI shortened the second title, so the page has no element showing exactly it;
+    # its text inside the block is enough to stop
+    body = ('<section><div><h3>QA Engineer</h3></div>'
+            '<div><h3>Backend Developer - Haifa</h3><a href="/jobs/2">Apply</a></div></section>')
+    assert _links(body, ["QA Engineer", "Backend Developer"])[0] == PAGE
+
+
+def test_another_title_mentioned_in_a_description_does_not_block_the_card():
+    body = ('<div><h3>QA Engineer</h3><p>You will work with the Backend Developer team.</p>'
+            '<a href="/jobs/1">Details</a></div>'
+            '<div><h3>Backend Developer</h3><a href="/jobs/2">Details</a></div>')
+    assert _links(body, ["QA Engineer", "Backend Developer"]) == [
+        "https://careers.example.com/jobs/1", "https://careers.example.com/jobs/2"]
+
+
+def _ref_links(body: str, jobs: list) -> list:
+    jobs = [{"title": t, "ref": r} for t, r in jobs]
+    js.assign_job_links(jobs, _soup(body), PAGE)
+    return [j["url"] for j in jobs]
+
+
+SAME_TITLES = ('<ul><li><span>Job No. 1001</span><h2>QA Engineer</h2><a href="/job/qa-engineer/">Details</a></li>'
+               '<li><span>Job No. 1002</span><h2>QA Engineer</h2><a href="/job/qa-engineer-2/">Details</a></li></ul>')
+
+
+def test_the_job_number_tells_same_titled_cards_apart():
+    assert _ref_links(SAME_TITLES, [("QA Engineer", "Job No. 1002"), ("QA Engineer", "1001")]) == [
+        "https://careers.example.com/job/qa-engineer-2/", "https://careers.example.com/job/qa-engineer/"]
+
+
+def test_same_titled_cards_without_a_usable_job_number_keep_the_listing_page():
+    assert _ref_links(SAME_TITLES, [("QA Engineer", "N/A"), ("QA Engineer", "N/A")]) == [PAGE, PAGE]
+    # a number no card shows, or one only part of another number
+    assert _ref_links(SAME_TITLES, [("QA Engineer", "1003"), ("QA Engineer", "100")]) == [PAGE, PAGE]
+
+
+def test_job_ref_reads_the_number_out_of_the_ai_answer():
+    assert js._job_ref("Job No. 48213") == "48213"
+    assert js._job_ref("R-1234") == "r-1234"
+    assert js._job_ref("N/A") is None and js._job_ref("") is None and js._job_ref(None) is None
+    assert js._job_ref("7") is None   # too short to tell postings apart
+
+
+def test_chunk_answers_keep_same_titled_jobs_with_different_numbers(monkeypatch):
+    answers = iter([[{"title": "QA Engineer", "ref": "1001"}, {"title": "QA Engineer", "ref": "1002"}],
+                    [{"title": "QA Engineer", "ref": "1002"}, {"title": "Backend Developer", "ref": "N/A"}]])
+    monkeypatch.setattr(js, "_call_ollama_once", lambda *a: next(answers))
+    monkeypatch.setattr(js, "_split_content", lambda c: ["chunk 1", "chunk 2"])
+    jobs = js.call_ollama("page", "Acme", PAGE, LOG)
+    assert [(j["title"], j["ref"]) for j in jobs] == [
+        ("QA Engineer", "1001"), ("QA Engineer", "1002"), ("Backend Developer", "N/A")]
+
+
 def test_the_ai_url_is_never_kept():
     assert _links("<p>QA Engineer</p>", ["QA Engineer"]) == [PAGE]
 
@@ -159,6 +213,26 @@ def test_the_listing_page_link_is_not_used_as_a_dedup_key():
     # two cities, same title, both only linked to the listing page: two different jobs
     jobs = [_job(url=PAGE), _job(url=PAGE, location="Tel Aviv, Israel")]
     assert len(js.filter_jobs(jobs, set(), LOG, source_url=PAGE)[js.TAB_JUNIOR]) == 2
+
+
+def test_same_titled_jobs_with_their_own_links_on_one_page_are_both_kept():
+    twins = [_job(url="https://acme.example/jobs/1"), _job(url="https://acme.example/jobs/2"),
+             _job(url=PAGE)]   # a third without its own link can't be told apart: duplicate
+    existing = set()
+    assert len(js.filter_jobs(twins, existing, LOG, source_url=PAGE)[js.TAB_JUNIOR]) == 2
+    # next run: both are already saved
+    assert js.filter_jobs(twins, existing, LOG, source_url=PAGE)[js.TAB_JUNIOR] == []
+
+
+def test_a_job_already_saved_stays_a_duplicate_under_a_new_link():
+    # saved by an earlier run (or found on another page this run), now seen with a link of its own
+    existing = {js.create_job_id("Junior QA Engineer", "Acme", "Haifa")}
+    assert js.filter_jobs([_job()], existing, LOG, source_url=PAGE)[js.TAB_JUNIOR] == []
+    existing = set()
+    js.filter_jobs([_job(url="https://jobs.example.org/view/9")], existing, LOG)   # e.g. a job site
+    assert js.filter_jobs([_job()], existing, LOG, source_url=PAGE)[js.TAB_JUNIOR] == []
+    js.filter_jobs([_job(url="https://acme.example/jobs/7")], existing := set(), LOG, source_url=PAGE)
+    assert js.filter_jobs([_job()], existing, LOG, source_url="https://other.example/careers")[js.TAB_JUNIOR] == []
 
 
 def test_existing_rows_give_both_keys():
