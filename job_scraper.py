@@ -3,9 +3,10 @@ job_scraper.py -- Automated job listings scraper -> Google Sheets
 Reads career page URLs from company_urls.txt, scrapes each for job postings,
 filters for Israeli software engineering roles, and saves to Google Sheets.
 
-Tabs:
-  Student_Jobs  -- student / intern / trainee positions
-  Junior_Jobs   -- entry, junior, graduate, and unclassified roles
+Tab:
+  Junior_Jobs   -- entry, junior, graduate, and unclassified roles. Student, intern
+                   and trainee roles are skipped; the old Student_Jobs tab is no
+                   longer written or read.
 
 Run manually:   python job_scraper.py
 Scheduled:      via run_scraper.bat + Windows Task Scheduler
@@ -385,7 +386,6 @@ JS_RENDERED_DOMAINS = LOCAL_CONFIG.get("js_rendered_domains", []) + [
 ]
 
 # Sheet tab names
-TAB_STUDENT = "Student_Jobs"
 TAB_JUNIOR  = "Junior_Jobs"
 
 # Column order for both tabs
@@ -419,10 +419,9 @@ SW_KEYWORDS = {
     "automation engineer", "ci/cd", "qa engineer", "test engineer", "sdet",
     "data engineer", "ml engineer", "machine learning", "ai engineer",
     "embedded software", "firmware", "game developer", "security engineer",
-    "student", "intern", "internship", "trainee",  # include student roles explicitly
     "embedded",
     # Hebrew -- matched as substrings, so attached prefixes (ל/ה/ו) still match
-    "תוכנה", "פיתוח", "מפתח", "מהנדס", "אוטומציה", "בדיקות", "סטודנט",
+    "תוכנה", "פיתוח", "מפתח", "מהנדס", "אוטומציה", "בדיקות",
 }
 
 # Israeli city names for location filtering
@@ -442,7 +441,7 @@ ISRAELI_CITIES = {
 # these domains we know every posting is Israeli by definition.
 ISRAEL_ONLY_DOMAINS = set(LOCAL_CONFIG.get("israel_only_domains", []))
 
-# Keywords that classify a role as student/intern
+# Keywords that mark a student/intern role -- skipped
 STUDENT_KEYWORDS = re.compile(
     r"\b(intern|internship|student|trainee|apprentice)\b", re.IGNORECASE
 )
@@ -656,18 +655,22 @@ def title_can_pass(title: str) -> bool:
     return is_software_role(title) and classify_role(title) is not None
 
 
+def is_student_role(title: str) -> bool:
+    return bool(STUDENT_KEYWORDS.search(title) or STUDENT_KEYWORDS_HE.search(title))
+
+
 def classify_role(title: str) -> str | None:
     """
-    Return tab name (TAB_STUDENT or TAB_JUNIOR) or None to reject.
+    Return TAB_JUNIOR, or None to reject.
 
     Logic:
-      - Student keywords  → always TAB_STUDENT (even if also 'senior', which is unusual)
-      - Senior keywords   → reject (None) -- not a junior role
-      - Junior keywords   → TAB_JUNIOR
-      - No keywords match → TAB_JUNIOR only if no senior signals; otherwise reject
+      - Student/intern keywords → reject (None) -- no longer wanted
+      - Senior keywords         → reject (None) -- not a junior role
+      - Junior keywords         → TAB_JUNIOR
+      - No keywords match       → TAB_JUNIOR (e.g. plain "Software Engineer")
     """
-    if STUDENT_KEYWORDS.search(title) or STUDENT_KEYWORDS_HE.search(title):
-        return TAB_STUDENT
+    if is_student_role(title):
+        return None
     if SENIOR_KEYWORDS.search(title) or SENIOR_KEYWORDS_HE.search(title):
         return None   # senior/principal/lead/director -- skip
     if JUNIOR_KEYWORDS.search(title) or JUNIOR_KEYWORDS_HE.search(title):
@@ -1209,7 +1212,8 @@ Return ONLY a valid JSON object in this exact format -- no preamble, no markdown
 }}
 
 Rules:
-- Include ONLY software engineering roles (developers, engineers, QA, DevOps, ML, embedded, student/intern tech roles).
+- Include ONLY software engineering roles (developers, engineers, QA, DevOps, ML, embedded).
+- Skip student, intern and trainee positions.
 - Include ONLY roles based in Israel or with Israeli cities mentioned.
 - If you find no qualifying jobs, return {{"jobs": []}}
 - For Israeli locations, use common English spellings (Tel Aviv, Haifa, Beer Sheva, Herzliya, Raanana, Netanya, Petah Tikva).
@@ -1576,13 +1580,11 @@ def assign_job_links(jobs: list, soup, page_url: str) -> int:
 JOBSPY_CONFIG = {
     # Search terms shared by Indeed, LinkedIn, Glassdoor, and Bayt.
     "search_terms": {
-        TAB_STUDENT: "software engineer intern",
         TAB_JUNIOR:  "junior software engineer",
     },
     # Google Jobs needs its own freeform search string -- be very specific
     # or it returns globally-mixed results.
     "google_search_terms": {
-        TAB_STUDENT: "software engineer intern Israel Tel Aviv",
         TAB_JUNIOR:  "junior software engineer Israel Tel Aviv",
     },
     "location":       "Israel",
@@ -1721,9 +1723,9 @@ def run_jobspy(log: logging.Logger) -> list:
 
 def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: str = "") -> dict:
     """
-    Filter raw AI output. Returns {"Student_Jobs": [...], "Junior_Jobs": [...]}.
+    Filter raw AI output. Returns {"Junior_Jobs": [...]}.
     """
-    results = {TAB_STUDENT: [], TAB_JUNIOR: []}
+    results = {TAB_JUNIOR: []}
     source_domain = urlparse(source_url).netloc.removeprefix("www.") if source_url else ""
     scrape_time = datetime.now()
     skipped = Counter()
@@ -1741,7 +1743,12 @@ def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: 
             skipped["non-SW"] += 1
             continue
 
-        # Classify first -- rejects senior/principal/lead/director roles
+        if is_student_role(title):
+            log.info("[filter] SKIP student:    %s", title)
+            skipped["student"] += 1
+            continue
+
+        # Classify -- rejects senior/principal/lead/director roles
         tab = classify_role(title)
         if tab is None:
             log.info("[filter] SKIP senior/lead: %s", title)
@@ -1804,9 +1811,9 @@ def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: 
         })
 
     if jobs:
-        kept = len(results[TAB_STUDENT]) + len(results[TAB_JUNIOR])
+        kept = len(results[TAB_JUNIOR])
         log.info("[filter] kept %d | %s", kept,
-                 " | ".join(f"{k} {skipped[k]}" for k in ("dup", "senior", "non-IL", "non-SW", "old", "hollow")))
+                 " | ".join(f"{k} {skipped[k]}" for k in ("dup", "senior", "student", "non-IL", "non-SW", "old", "hollow")))
     return results
 
 
@@ -2412,7 +2419,6 @@ def main():
     try:
         gc = _get_gc()
         spreadsheet = _open_spreadsheet(gc, args.sheet)
-        ws_student = _get_or_create_tab(spreadsheet, TAB_STUDENT, log)
         ws_junior  = _get_or_create_tab(spreadsheet, TAB_JUNIOR,  log)
         sheet_url  = spreadsheet.url
         log.info("[startup] Sheet ready: %s", sheet_url)
@@ -2420,7 +2426,7 @@ def main():
         log.error("[startup] Google Sheets error: %s", e)
         sys.exit(1)
 
-    worksheets = {TAB_STUDENT: ws_student, TAB_JUNIOR: ws_junior}
+    worksheets = {TAB_JUNIOR: ws_junior}
 
     # -- 3. Load existing job IDs for deduplication ----------------------------
     existing_ids = load_existing_ids(worksheets, log)
@@ -2433,7 +2439,7 @@ def main():
 
     # -- 5. JobSpy / Indeed search ---------------------------------------------
     start_time = datetime.now()
-    all_new = {TAB_STUDENT: [], TAB_JUNIOR: []}
+    all_new = {TAB_JUNIOR: []}
     failed_urls = []
     url_results = []
 
@@ -2444,11 +2450,8 @@ def main():
                 if not job.get("company"):
                     job["company"] = "N/A"
             jobspy_categorized = filter_jobs(jobspy_jobs, existing_ids, log)
-            n_student = len(jobspy_categorized[TAB_STUDENT])
-            n_junior  = len(jobspy_categorized[TAB_JUNIOR])
-            n_saved   = n_student + n_junior
-            log.info("[jobspy] Kept after filtering: %d student, %d junior", n_student, n_junior)
-            all_new[TAB_STUDENT].extend(jobspy_categorized[TAB_STUDENT])
+            n_saved = len(jobspy_categorized[TAB_JUNIOR])
+            log.info("[jobspy] Kept after filtering: %d", n_saved)
             all_new[TAB_JUNIOR].extend(jobspy_categorized[TAB_JUNIOR])
             url_results.append({
                 "url":        "JobSpy (Indeed/LinkedIn/Glassdoor/Google/Bayt)",
@@ -2471,8 +2474,7 @@ def main():
             url_results.append({"url": label, "status": "FAILED", "jobs_found": 0, "jobs_saved": 0})
             continue
         categorized = filter_jobs(feed_jobs, existing_ids, log, source_url=cfg["feed_url"])
-        n_saved = len(categorized[TAB_STUDENT]) + len(categorized[TAB_JUNIOR])
-        all_new[TAB_STUDENT].extend(categorized[TAB_STUDENT])
+        n_saved = len(categorized[TAB_JUNIOR])
         all_new[TAB_JUNIOR].extend(categorized[TAB_JUNIOR])
         url_results.append({"url": label, "status": "SAVED" if n_saved else "FILTERED",
                             "jobs_found": len(feed_jobs), "jobs_saved": n_saved, "via": "feed"})
@@ -2510,10 +2512,10 @@ def main():
 
     # Jobs are written as they accumulate whenever the run pauses, so a run that is
     # stopped while paused (Task Scheduler's time limit, or closed by hand) keeps them.
-    saved_upto = {TAB_STUDENT: 0, TAB_JUNIOR: 0}
+    saved_upto = {TAB_JUNIOR: 0}
 
     def save_pending():
-        for tab, ws in ((TAB_STUDENT, ws_student), (TAB_JUNIOR, ws_junior)):
+        for tab, ws in worksheets.items():
             save_jobs_to_tab(ws, all_new[tab][saved_upto[tab]:], tab, log)
             saved_upto[tab] = len(all_new[tab])
 
@@ -2529,7 +2531,7 @@ def main():
         if bar:
             current["label"] = extract_company_from_url(url)
             bar.update(page_task, completed=i - 1, description=current["label"],
-                       saved=len(all_new[TAB_STUDENT]) + len(all_new[TAB_JUNIOR]))
+                       saved=len(all_new[TAB_JUNIOR]))
         if i > 1 and (i - 1) % 10 == 0:
             save_pending()  # so closing the window mid-run loses at most a few pages' jobs
         if datetime.now() >= deadline or not wait_while_gaming(log, save_pending, deadline):
@@ -2578,11 +2580,8 @@ def main():
                         job["company"] = company
 
                 categorized = filter_jobs(raw_jobs, existing_ids, log, source_url=url)
-                n_student = len(categorized[TAB_STUDENT])
-                n_junior  = len(categorized[TAB_JUNIOR])
-                n_saved   = n_student + n_junior
-                log.info("  Found: %d student, %d junior", n_student, n_junior)
-                all_new[TAB_STUDENT].extend(categorized[TAB_STUDENT])
+                n_saved = len(categorized[TAB_JUNIOR])
+                log.info("  Found: %d", n_saved)
                 all_new[TAB_JUNIOR].extend(categorized[TAB_JUNIOR])
 
                 url_results.append({"url": url, "status": "SAVED" if n_saved else "FILTERED",
@@ -2602,7 +2601,7 @@ def main():
     if bar:
         visited = sum(r["status"] not in ("SKIPPED", "RESTING") for r in url_results if r["url"] in set(urls))
         bar.update(page_task, completed=visited, description="done",
-                   saved=len(all_new[TAB_STUDENT]) + len(all_new[TAB_JUNIOR]))
+                   saved=len(all_new[TAB_JUNIOR]))
         bar.stop()
         _status_hook = None
 
@@ -2616,7 +2615,7 @@ def main():
 
     # -- 9. Summary ------------------------------------------------------------
     duration = datetime.now() - start_time
-    total = len(all_new[TAB_STUDENT]) + len(all_new[TAB_JUNIOR])
+    total = len(all_new[TAB_JUNIOR])
 
     jobspy_result = next((r for r in url_results if r["url"].startswith("JobSpy")), None)
 
@@ -2633,7 +2632,7 @@ def main():
         print(f"  Not reached:    {skipped} URL(s) -- run ended at its time limit; the next run starts with them")
     if resting:
         print(f"  Resting:        {len(resting)} URL(s) with no jobs lately, checked every {REST_DAYS} days")
-    print(f"  New jobs saved: {total} ({len(all_new[TAB_STUDENT])} student, {len(all_new[TAB_JUNIOR])} junior)")
+    print(f"  New jobs saved: {total}")
     if failed_urls:
         print(f"  Failed URLs:    {len(failed_urls)}")
         for u in failed_urls:

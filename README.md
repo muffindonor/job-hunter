@@ -1,14 +1,14 @@
 # Job Board Scraper
 
-An unattended Python pipeline that collects junior and student software jobs in Israel from ~100 company career pages, reads hiring platforms' own job data where it can and extracts the rest with a local LLM, filters and deduplicates them, and writes them to Google Sheets, newest first.
+An unattended Python pipeline that collects junior and entry-level software jobs in Israel from ~100 company career pages, reads hiring platforms' own job data where it can and extracts the rest with a local LLM, filters and deduplicates them, and writes them to Google Sheets, newest first.
 
 ```
                      ┌─► platform feed (Comeet, Workday, Ashby, ──────────┐
  company_urls.txt ───┤   Greenhouse, Lever, SmartRecruiters)              │
                      └─► scrape (3 tiers) ─► Ollama LLM extract ──────────┤
  JobSpy (Indeed, LinkedIn) ───────────────────────────────────────────────┼─► filter ─► dedupe ─► Google Sheets
- JSON job feeds (local config) ───────────────────────────────────────────┘   role,      MD5 id    Student_Jobs
-                                                                              location,            Junior_Jobs
+ JSON job feeds (local config) ───────────────────────────────────────────┘   role,      MD5 id    Junior_Jobs
+                                                                              location,
                                                                               date
 ```
 
@@ -20,7 +20,7 @@ An unattended Python pipeline that collects junior and student software jobs in 
 4. **Extracts** title, location, description, qualifications and date posted from the page text with a local Ollama model (`qwen2.5:7b` by default), calling its HTTP API, then takes each job's own link from the page's HTML.
 5. **Filters**: software roles only (English and Hebrew keywords), Israeli locations only, seniors and leads rejected, old postings dropped.
 6. **Deduplicates** against everything already in the sheet.
-7. **Writes** new rows to two tabs, `Student_Jobs` and `Junior_Jobs`, inserted at the top so each tab reads newest to oldest.
+7. **Writes** new rows to the `Junior_Jobs` tab, inserted at the top so it reads newest to oldest.
 8. **Reports**: every run writes a debug report that classifies each source as `SAVED`, `FILTERED`, `NO_JOBS`, `FAILED`, `SKIPPED` or `RESTING`, and marks sources read from platform data.
 
 ## How it works
@@ -63,7 +63,7 @@ When several cards show the same title (staffing agencies often list two "SAP FI
 When that isn't certain (same-titled postings without a number, a card with several links, a title the model reworded, a page with no job links at all), the job keeps the listing page's URL. A wrong link is worse than none. Relative links resolve against the address the page actually loaded from, after redirects. On 17 real career pages this linked 62 of 95 jobs, all checked correct; most of the rest were on pages whose jobs have no links of their own. On a 240-job staffing-agency listing it links 235, all correct. Before the job numbers and the stricter card check, it linked 136.
 
 ### Filtering and deduplication
-- **Role**: keyword match on the title (English and Hebrew); titles with student/intern words go to `Student_Jobs`, senior/lead/principal/manager/architect titles are rejected, everything else goes to `Junior_Jobs`.
+- **Role**: keyword match on the title (English and Hebrew); student/intern/trainee titles and senior/lead/principal/manager/architect titles are rejected, everything else goes to `Junior_Jobs`. (Student roles used to go to a `Student_Jobs` tab, which the scraper no longer writes or reads.)
 - **Location**: Israeli city list, "Israel"/"ישראל", or an ISO `, IL` suffix. A few Israel-only sources skip the check, since the model often returns no location for them.
 - **Dates**: some ATS pages only show "Posted 3 Days Ago", which models tend to copy verbatim. `normalize_date_posted()` resolves it against the scrape timestamp, and falls back to `N/A` for "30+ Days Ago" instead of writing a misleadingly precise date.
 - **Dedup keys**: a job is a duplicate if either key is already in the sheet. IDs are recomputed from the sheet each run, so there is no separate state file.

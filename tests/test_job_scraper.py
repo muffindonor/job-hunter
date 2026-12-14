@@ -79,9 +79,9 @@ def test_create_job_id_keeps_hebrew_titles_distinct():
 # -- classify_role ------------------------------------------------------------
 
 @pytest.mark.parametrize("title, expected", [
-    ("Software Engineering Intern", js.TAB_STUDENT),
-    ("Student Software Developer", js.TAB_STUDENT),
-    ("סטודנט לפיתוח תוכנה", js.TAB_STUDENT),
+    ("Software Engineering Intern", None),    # student/intern roles are no longer wanted
+    ("Student Software Developer", None),
+    ("סטודנט לפיתוח תוכנה", None),
     ("Junior Backend Developer", js.TAB_JUNIOR),
     ("Graduate Software Engineer", js.TAB_JUNIOR),
     ("ג'וניור מפתח", js.TAB_JUNIOR),
@@ -90,7 +90,7 @@ def test_create_job_id_keeps_hebrew_titles_distinct():
     ("Staff Engineer", None),
     ("Engineering Manager", None),
     ("מפתח בכיר", None),
-    ("Senior Intern Mentor", js.TAB_STUDENT), # student signal wins by design
+    ("Senior Intern Mentor", None),
 ])
 def test_classify_role(title, expected):
     assert js.classify_role(title) == expected
@@ -267,15 +267,15 @@ def _job(**overrides):
 def test_filter_jobs_routes_and_rejects():
     jobs = [
         _job(),                                                         # kept -> junior
-        _job(title="Software Engineering Intern", url="https://acme.example/jobs/2"),  # kept -> student
+        _job(title="Software Engineering Intern", url="https://acme.example/jobs/2"),  # student: rejected
         _job(title="Senior Software Engineer"),                          # senior: rejected
         _job(title="Office Administrator"),                              # not software: rejected
         _job(title="Backend Developer", location="Austin, TX"),         # non-Israel: rejected
         _job(title="Data Engineer", date_posted="2019-03-01"),          # old: rejected
     ]
     result = js.filter_jobs(jobs, set(), LOG)
+    assert result == {js.TAB_JUNIOR: result[js.TAB_JUNIOR]}   # one tab only
     assert [j["title"] for j in result[js.TAB_JUNIOR]] == ["Junior Software Engineer"]
-    assert [j["title"] for j in result[js.TAB_STUDENT]] == ["Software Engineering Intern"]
 
 
 def test_filter_jobs_resolves_relative_dates_and_stamps_date_added():
@@ -287,7 +287,7 @@ def test_filter_jobs_resolves_relative_dates_and_stamps_date_added():
 
 def test_filter_jobs_deduplicates_against_existing_ids_and_within_a_batch():
     existing = {js.create_job_id("Junior Software Engineer", "Acme", "Tel Aviv, Israel")}
-    assert js.filter_jobs([_job()], existing, LOG) == {js.TAB_STUDENT: [], js.TAB_JUNIOR: []}
+    assert js.filter_jobs([_job()], existing, LOG) == {js.TAB_JUNIOR: []}
 
     batch = [_job(), _job(url="https://acme.example/jobs/other")]   # same title+company+location
     kept = js.filter_jobs(batch, set(), LOG)[js.TAB_JUNIOR]
