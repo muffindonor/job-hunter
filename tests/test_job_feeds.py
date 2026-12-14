@@ -69,11 +69,37 @@ def test_fetch_feed_jobs_falls_back_when_there_is_no_feed(monkeypatch):
 
 
 def test_fetch_feed_jobs_falls_back_when_the_feed_breaks(monkeypatch):
+    calls = []
     def boom(*a, **kw):
+        calls.append(a)
         raise ConnectionError("down")
     monkeypatch.setattr(jf, "http_get", boom)
+    monkeypatch.setattr(jf, "FEED_RETRY_WAIT", 0)
     assert jf.fetch_feed_jobs("https://jobs.ashbyhq.com/acme", LOG) is None
+    assert len(calls) == 2   # tried twice before giving up
 
+
+def test_fetch_feed_jobs_retries_a_feed_that_answers_with_an_error_page_once(monkeypatch):
+    answers = iter([ValueError("Expecting value: line 1 column 1 (char 0)"), [{"title": "QA Engineer"}]])
+    def read(*a):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(jf, "_read_feed", read)
+    monkeypatch.setattr(jf, "FEED_RETRY_WAIT", 0)
+    assert jf.fetch_feed_jobs("https://jobs.ashbyhq.com/acme", LOG) == [{"title": "QA Engineer"}]
+
+
+
+def test_a_reply_that_is_not_json_says_what_came_back():
+    resp = FakeResponse(text="<html>\n  <title>Service Unavailable</title>", status=503)
+    try:
+        jf._json(resp)
+    except ValueError as e:
+        assert str(e) == "HTTP 503, not JSON: '<html> <title>Service Unavailable</title>'"
+    else:
+        raise AssertionError("expected ValueError")
 
 # -- Comeet ----------------------------------------------------------------------------
 

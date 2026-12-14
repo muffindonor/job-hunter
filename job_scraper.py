@@ -1215,6 +1215,7 @@ Rules:
 - For Israeli locations, use common English spellings (Tel Aviv, Haifa, Beer Sheva, Herzliya, Raanana, Netanya, Petah Tikva).
 - "title" is the job title only: no location, date, company name or department.
 - Do NOT invent jobs that are not clearly listed in the content.
+- Skip blog posts, employee stories, news and articles, even when they name a role ("From Intern to Engineer at ..."): include only open positions someone can apply for.
 - Output ONLY the JSON object.
 """
 

@@ -15,6 +15,7 @@ import html
 import json
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
@@ -31,6 +32,7 @@ TIMEOUT = 20
 FIELD_LIMIT = 1000          # characters kept per description/qualifications cell
 WORKDAY_MAX_JOBS = 400      # list entries read per Workday site
 SMARTRECRUITERS_MAX = 400
+FEED_RETRY_WAIT = 5         # seconds before the one retry of a feed that failed
 
 
 def http_get(url: str, timeout: int = TIMEOUT, accept_json: bool = False, **kw):
@@ -150,12 +152,21 @@ _WORKDAY_SITE_RE = re.compile(
 _WORKDAY_NOT_SITE = {"wday", "job", "jobs", "login"}
 
 
+def _json(resp):
+    """The response's JSON; when it isn't JSON, an error that says what came back instead."""
+    try:
+        return resp.json()
+    except ValueError:
+        start = " ".join(str(getattr(resp, "text", ""))[:80].split())
+        raise ValueError(f"HTTP {getattr(resp, 'status_code', '?')}, not JSON: {start!r}") from None
+
+
 def workday_jobs(host: str, tenant: str, site: str, facets: dict, title_ok) -> list:
     base = f"https://{host}/wday/cxs/{tenant}/{site}"
     body = {"limit": 20, "offset": 0, "searchText": "" if facets else "Israel", "appliedFacets": facets}
     listed = []
     while body["offset"] < WORKDAY_MAX_JOBS:
-        page = http_post_json(base + "/jobs", body).json()
+        page = _json(http_post_json(base + "/jobs", body))
         postings = page.get("jobPostings") or []
         listed += postings
         if not postings or body["offset"] + len(postings) >= page.get("total", 0):
@@ -165,7 +176,7 @@ def workday_jobs(host: str, tenant: str, site: str, facets: dict, title_ok) -> l
     for p in listed:
         if not title_ok(p.get("title", "")):
             continue  # only fetch full postings for roles that can pass the filters
-        info = http_get(base + p["externalPath"], accept_json=True).json().get("jobPostingInfo", {})
+        info = _json(http_get(base + p["externalPath"], accept_json=True)).get("jobPostingInfo", {})
         description, requirements = split_requirements(html_to_text(info.get("jobDescription")))
         rows.append(_row(info.get("title") or p.get("title"), tenant.title(),
                          info.get("location") or p.get("locationsText"), description, requirements,
@@ -343,20 +354,30 @@ def fetch_feed_jobs(url: str, log: logging.Logger, title_ok=lambda t: True):
         if found is None:
             return None
         kind, p = found
-        if kind == "comeet":
-            rows = comeet_jobs(p["name"], p["uid"], p["page_domain"])
-        elif kind == "workday":
-            rows = workday_jobs(p["host"], p["tenant"], p["site"], p["facets"], title_ok)
-        elif kind == "ashby":
-            rows = ashby_jobs(p["id"])
-        elif kind == "greenhouse":
-            rows = greenhouse_jobs(p["id"])
-        elif kind == "lever":
-            rows = lever_jobs(p["id"], "eu." if "eu.lever.co" in url else "")
-        else:
-            rows = smartrecruiters_jobs(p["id"], title_ok)
+        try:
+            rows = _read_feed(kind, p, url, title_ok)
+        except Exception as e:
+            # Some platforms now and then answer with an error page instead of their
+            # data; scraping the page instead can pick up things that aren't jobs.
+            log.info("[feed] %s feed failed (%s) -- retrying once", kind.title(), str(e)[:100])
+            time.sleep(FEED_RETRY_WAIT)
+            rows = _read_feed(kind, p, url, title_ok)
         log.info("[feed] %s feed: %d job(s)", kind.title(), len(rows))
         return rows
     except Exception as e:
         log.info("[feed] No usable feed (%s) -- scraping the page instead", str(e)[:100])
         return None
+
+
+def _read_feed(kind: str, p: dict, url: str, title_ok) -> list:
+    if kind == "comeet":
+        return comeet_jobs(p["name"], p["uid"], p["page_domain"])
+    if kind == "workday":
+        return workday_jobs(p["host"], p["tenant"], p["site"], p["facets"], title_ok)
+    if kind == "ashby":
+        return ashby_jobs(p["id"])
+    if kind == "greenhouse":
+        return greenhouse_jobs(p["id"])
+    if kind == "lever":
+        return lever_jobs(p["id"], "eu." if "eu.lever.co" in url else "")
+    return smartrecruiters_jobs(p["id"], title_ok)

@@ -35,7 +35,7 @@ Many career pages are a hiring platform's widget, and the platform publishes the
 | Ashby, Greenhouse, Lever (incl. EU), SmartRecruiters | their public job-board APIs |
 | Single-file JSON feeds | configured per site in `local_config.json` |
 
-This gives exact titles, locations, dates and per-job links, and skips the AI step for those pages. Full postings are fetched only for titles that can pass the role filter. Detection only trusts explicit markers: a Comeet ID is accepted from a `comeet_uid`-style field or a hosted-page link, never from any number that looks like one, and a Comeet board linked from a company page must list that company's domain. If a feed fails or the page has none, the page goes through the normal scraping path.
+This gives exact titles, locations, dates and per-job links, and skips the AI step for those pages. Full postings are fetched only for titles that can pass the role filter. Detection only trusts explicit markers: a Comeet ID is accepted from a `comeet_uid`-style field or a hosted-page link, never from any number that looks like one, and a Comeet board linked from a company page must list that company's domain. A feed that fails is retried once after 5 seconds, because platforms sometimes answer with an error page instead of their data; the log then shows the HTTP status and the start of what came back. If it fails again or the page has none, the page goes through the normal scraping path.
 
 ### Three-tier scraping
 | Tier | Used for |
@@ -48,7 +48,7 @@ A DNS pre-check skips hosts that no longer resolve, and LinkedIn career pages ar
 
 ### LLM extraction
 - The page text keeps its line structure (one line per heading, list item, table cell and so on), so a job's title, location and date reach the model as separate lines. Flattened into one line, the model glued them together ("Software Engineer Karmiel (On-site)"), which broke both the title and the duplicate check. The prompt also asks for the title alone.
-- The prompt forbids inventing jobs, and the answer is constrained to a JSON schema of the job fields (Ollama structured outputs), so field names and types can't drift.
+- The prompt forbids inventing jobs and tells the model to skip blog posts and employee stories that name a role (career sites often show them next to the openings), and the answer is constrained to a JSON schema of the job fields (Ollama structured outputs), so field names and types can't drift.
 - Long pages are split, between lines, into overlapping chunks (8000 characters, 400 overlap, at most 4 chunks) because a 7B model extracts poorly from very long input. Results are merged and deduplicated by title and job number.
 - If the JSON comes back truncated, the call is retried with a larger token budget (`num_predict` 2048 to 4096). If it is still cut off, the jobs written out in full before the cut are kept instead of discarding the whole chunk. If the server rejects `format=json`, it retries without it. Markdown fences and trailing commas, both common LLM mistakes, are stripped before parsing.
 - Prompt text that leaks into a field (for example "N/A if not found") is detected and blanked.
