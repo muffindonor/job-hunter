@@ -297,3 +297,76 @@ def test_filter_jobs_deduplicates_against_existing_ids_and_within_a_batch():
 def test_filter_jobs_drops_hollow_entries_without_a_direct_url():
     hollow = _job(description="N/A", qualifications="N/A", url="")
     assert js.filter_jobs([hollow], set(), LOG)[js.TAB_JUNIOR] == []
+
+
+# -- required_years: experience that locks a junior out -----------------------
+
+@pytest.mark.parametrize("text, expected", [
+    ("3+ years of experience in Python", 3),
+    ("At least 3 years of experience", 3),
+    ("* 3\\-5 years of hands\\-on experience", 3),          # markdown-escaped dash; a range counts by its low end
+    ("Minimum 5 yrs experience in C++", 5),
+    ("Over 2 years of experience", 3),                        # "over 2" means 3 or more
+    ("more than 4 years' experience", 5),
+    ("ניסיון של שלוש שנים לפחות", 3),
+    ("3 שנות ניסיון בפיתוח", 3),
+    ("לפחות 2\\-3 שנות ניסיון בפיתוח Full Stack", 2),
+    ("Experience: four years in backend", 4),
+    ("2+ years of experience", 2),
+    ("1-3 years of experience", 1),
+    ("0\u20132 years of hands\u2011on experience", 0),        # en dash, non-breaking hyphen
+    ("1 to 2 years of experience", 1),
+    ("Up to 3 years of experience", None),                   # an upper limit is not a requirement
+    ("Experience with Python is an advantage, 5 years", None),
+    ("3+ years of experience - a plus", None),
+    ("We have 10 years of experience in the market.\nOur company is 25 years old", 10),
+    ("Over 20 years of experience, Acme delivers solutions", None),   # a company's age, not a requirement
+    ("Acme was founded 5 years ago", None),                  # no experience wording
+    ("Python and SQL", None),
+    ("", None),
+])
+def test_required_years(text, expected):
+    assert js.required_years(text) == expected
+
+
+def test_required_years_takes_the_highest_of_several_requirements():
+    assert js.required_years("* 1 year of experience with SQL\n* 4 years of experience in Java") == 4
+    # one sentence's advantage doesn't excuse another sentence's requirement
+    assert js.required_years("5 years of experience is an advantage. 3 years of experience in C#") == 3
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("5+ years", 5),                                          # no experience wording needed
+    ("4 Years, Deep learning, Python, PyTorch, C++", 4),
+    ("5+ years of experience in Java, Kubernetes an advantage", 5),
+    ("B.Sc., 2+ years, Python", 2),
+    ("3 years - advantage", None),
+    ("4-year degree, Python", None),
+    ("Python, SQL", None),
+])
+def test_required_years_in_a_requirements_list(text, expected):
+    assert js.required_years(text, requirements_list=True) == expected
+
+
+def test_filter_jobs_reads_bare_years_in_qualifications_only():
+    def job(title, description, qualifications):
+        return {"title": title, "company": "Acme", "location": "Haifa, Israel",
+                "description": description, "qualifications": qualifications, "date_posted": "N/A",
+                "url": ""}
+    jobs = [job("DevOps Engineer", "N/A", "5+ years"),
+            job("Backend Developer", "Acme was founded 5 years ago", "Python")]
+    kept = js.filter_jobs(jobs, set(), logging.getLogger("test"))["Junior_Jobs"]
+    assert [j["title"] for j in kept] == ["Backend Developer"]
+
+
+def test_filter_jobs_rejects_jobs_asking_for_three_or_more_years():
+    jobs = [
+        _job(title="Backend Developer", qualifications="3+ years of experience in Python",
+             url="https://acme.example/jobs/1"),
+        _job(title="Data Engineer", description="At least 5 years of experience", url="https://acme.example/jobs/2"),
+        _job(title="Frontend Developer", qualifications="1-2 years of experience", url="https://acme.example/jobs/3"),
+        _job(title="QA Engineer", qualifications="Experience with Selenium is an advantage (3 years)",
+             url="https://acme.example/jobs/4"),
+    ]
+    kept = js.filter_jobs(jobs, set(), LOG)[js.TAB_JUNIOR]
+    assert [j["title"] for j in kept] == ["Frontend Developer", "QA Engineer"]

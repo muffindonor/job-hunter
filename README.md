@@ -18,7 +18,7 @@ An unattended Python pipeline that collects junior and entry-level software jobs
 2. **Reads platform data first**: when a career page runs on a hiring platform with public job data, the jobs are read from that data directly, with no scraping or AI step (see below).
 3. **Scrapes** every other career page with the cheapest method that works, escalating only when needed.
 4. **Extracts** title, location, description, qualifications and date posted from the page text with a local Ollama model (`qwen2.5:7b` by default), calling its HTTP API, then takes each job's own link from the page's HTML.
-5. **Filters**: software roles only (English and Hebrew keywords), Israeli locations only, seniors and leads rejected, old postings dropped.
+5. **Filters**: software roles only (English and Hebrew keywords), Israeli locations only, seniors and leads rejected, jobs asking for 3 or more years of experience rejected, old postings dropped.
 6. **Deduplicates** against everything already in the sheet.
 7. **Writes** new rows to the `Junior_Jobs` tab, inserted at the top so it reads newest to oldest.
 8. **Reports**: every run writes a debug report that classifies each source as `SAVED`, `FILTERED`, `NO_JOBS`, `FAILED`, `SKIPPED` or `RESTING`, and marks sources read from platform data.
@@ -36,6 +36,10 @@ Many career pages are a hiring platform's widget, and the platform publishes the
 | Single-file JSON feeds | configured per site in `local_config.json` |
 
 This gives exact titles, locations, dates and per-job links, and skips the AI step for those pages. Full postings are fetched only for titles that can pass the role filter. Detection only trusts explicit markers: a Comeet ID is accepted from a `comeet_uid`-style field or a hosted-page link, never from any number that looks like one, and a Comeet board linked from a company page must list that company's domain. A feed that fails is retried once after 5 seconds, because platforms sometimes answer with an error page instead of their data; the log then shows the HTTP status and the start of what came back. If it fails again or the page has none, the page goes through the normal scraping path.
+
+### Job cards read from the page
+
+A career site that puts every job in its own HTML, one block each, can be listed under `card_feeds` in `local_config.json` with CSS selectors for the card, title, description and link, plus the labels of its location and date lines. Each job then keeps its exact title and link with no AI step, and its page is left out of the scraped URLs. If the page can't be read or holds no cards after one retry, the run lists it as `FAILED`.
 
 ### Three-tier scraping
 | Tier | Used for |
@@ -58,12 +62,15 @@ The model reads text, so it can't see where links point: it used to return the l
 1. a link whose text shows the job's title (a longer title that contains it, such as "Senior QA Engineer" for "QA Engineer", doesn't count), or
 2. the title shown in a card: the nearest block around it that holds exactly one link, appearing nowhere else on the page. The block must not hold another job's title element. A title merely mentioned in a description doesn't count.
 
+Some sites show a job's own address only in its social share buttons. A share button counts as a link to the page it shares, when that page is on the site itself. A share button for another site, or with no address, is ignored.
+
 When several cards show the same title (staffing agencies often list two "SAP FI Consultant" openings), the job's number picks the card. The model copies the number shown with each job ("Job No. 48213"), and the card must show that number as a whole token.
 
 When that isn't certain (same-titled postings without a number, a card with several links, a title the model reworded, a page with no job links at all), the job keeps the listing page's URL. A wrong link is worse than none. Relative links resolve against the address the page actually loaded from, after redirects. On 17 real career pages this linked 62 of 95 jobs, all checked correct; most of the rest were on pages whose jobs have no links of their own. On a 240-job staffing-agency listing it links 235, all correct. Before the job numbers and the stricter card check, it linked 136.
 
 ### Filtering and deduplication
 - **Role**: keyword match on the title (English and Hebrew); student/intern/trainee titles and senior/lead/principal/manager/architect titles are rejected, everything else goes to `Junior_Jobs`. (Student roles used to go to a `Student_Jobs` tab, which the scraper no longer writes or reads.)
+- **Experience**: a job whose description or qualifications ask for 3 or more years of experience is rejected, since it won't hire a junior. A range counts by its low end ("2-4 years" passes, "3-5" doesn't) and "over 2 years" counts as 3. Ignored: sentences that call it an advantage or preferred, "up to" limits, numbers over 10 (a company's age) and, in the description, years mentioned without the word experience. The qualifications field is the job's requirements list, so there a bare "5+ years" counts, and each comma-separated item is judged on its own. Hebrew is read too, including number words ("שלוש שנות ניסיון"). Jobs with no description text can't be judged and are kept.
 - **Location**: Israeli city list, "Israel"/"ישראל", or an ISO `, IL` suffix. A few Israel-only sources skip the check, since the model often returns no location for them.
 - **Dates**: some ATS pages only show "Posted 3 Days Ago", which models tend to copy verbatim. `normalize_date_posted()` resolves it against the scrape timestamp, and falls back to `N/A` for "30+ Days Ago" instead of writing a misleadingly precise date.
 - **Dedup keys**: a job is a duplicate if either key is already in the sheet. IDs are recomputed from the sheet each run, so there is no separate state file.
@@ -83,7 +90,7 @@ When that isn't certain (same-titled postings without a number, a card with seve
 - **Resting empty pages**: a page the AI found no jobs on four runs in a row (two days) is checked only every three days after that, and listed as `RESTING`; it goes back to every run as soon as it shows jobs. Platform feeds are cheap and are always read. Both lists are kept in a local, git-ignored `run_state.json`.
 
 ### Debug report
-Each run writes `debug/debug_YYYYMMDD_HHMM.txt`. From a real run: 374 raw jobs extracted, 30 saved, across 92 sources in 37 minutes (3 `SAVED`, 43 `FILTERED`, 41 `NO_JOBS`, 5 `FAILED`). The `FAILED` section lists the URLs worth fixing in `company_urls.txt`.
+Each run writes `debug/debug_YYYYMMDD_HHMM.txt`, holding only that run's part of the day's log. When a scraping tier returns a page with too little text to read jobs from, the log says how many characters it got. From a real run: 374 raw jobs extracted, 30 saved, across 92 sources in 37 minutes (3 `SAVED`, 43 `FILTERED`, 41 `NO_JOBS`, 5 `FAILED`). The `FAILED` section lists the URLs worth fixing in `company_urls.txt`.
 
 ## Setup (Windows)
 
@@ -101,7 +108,7 @@ ollama pull qwen2.5:7b
 2. **Google Sheets:** create a sheet named `job-scrapper` (or pass `--sheet`), and share it with the service account's email as an editor.
 3. **Credentials:** `set GOOGLE_SHEETS_CREDS=C:\path\to\service-account.json`
 4. **URLs:** create `company_urls.txt` with one career-page URL per line. A line starting with `#`, or anything after ` #` on a line, is a comment.
-5. **Optional local settings:** copy `local_config.example.json` to `local_config.json` for Israel-only boards, display names, extra JavaScript-rendered sites and single-file JSON job feeds, and `games.example.txt` to `games.txt` for games the store scan misses.
+5. **Optional local settings:** copy `local_config.example.json` to `local_config.json` for Israel-only boards, display names, extra JavaScript-rendered sites, single-file JSON job feeds and job-card pages, and `games.example.txt` to `games.txt` for games the store scan misses.
 
 `company_urls.txt`, `local_config.json`, `games.txt` and the generated `run_state.json` are personal and git-ignored; the public code holds no company list and no game names.
 

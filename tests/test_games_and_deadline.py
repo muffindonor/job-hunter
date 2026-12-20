@@ -184,3 +184,14 @@ def test_prompt_errors_count_as_no(monkeypatch):
     import ctypes
     monkeypatch.setattr(ctypes, "windll", Boom(), raising=False)
     assert REAL_ASK_TO_START_NOW(1) is False
+
+
+def test_debug_report_holds_only_its_own_runs_log(tmp_path):
+    log = tmp_path / "day.log"
+    morning = "07:00:01 [INFO] morning run line\n"
+    log.write_text(morning + "19:00:01 [INFO] evening run line\n", encoding="utf-8")
+    report = tmp_path / "debug.txt"
+    js.write_debug_report(report, [], log, datetime.now(), timedelta(minutes=1), "sheet",
+                          log_offset=len(morning.encode("utf-8")))
+    text = report.read_text(encoding="utf-8")
+    assert "evening run line" in text and "morning run line" not in text

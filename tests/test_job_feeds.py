@@ -28,6 +28,36 @@ def fake_get(routes):
     return get
 
 
+CARD_CFG = {"company": "Example Company", "page_url": "https://jobs.example.com/all/", "country": "Israel",
+            "card": ".job", "title": "h3", "description": ".text", "link": ".copy", "link_attr": "data-copy",
+            "location_label": "Location", "date_label": "Posted"}
+
+CARD_PAGE = """
+<div class="job"><h3>QA Engineer</h3><button class="copy" data-copy="/jobs/7/"></button>
+  <div class="text"><p>Test the product.</p><p>Requirements:</p><ul><li>1 year</li><li>Python</li></ul></div>
+  <span>Location : Haifa</span><span>Posted : 3/11/2026</span></div>
+<div class="job"><h3>No link, so not a job we can point at</h3></div>
+"""
+
+
+def test_card_rows_reads_each_card_with_its_own_link():
+    assert jf.card_rows(CARD_PAGE, CARD_CFG) == [{
+        "title": "QA Engineer", "company": "Example Company", "location": "Haifa, Israel",
+        "description": "Test the product.", "qualifications": "1 year\nPython",
+        "date_posted": "2026-11-03", "url": "https://jobs.example.com/jobs/7/"}]
+
+
+def test_card_feed_retries_once_then_reports_a_page_without_cards(monkeypatch):
+    monkeypatch.setattr(jf.time, "sleep", lambda s: None)
+    answers = iter([FakeResponse(text="Bad gateway", status=502), FakeResponse(text=CARD_PAGE)])
+    monkeypatch.setattr(jf, "http_get", lambda *a, **kw: next(answers))
+    assert [r["title"] for r in jf.card_feed_jobs(CARD_CFG, LOG)] == ["QA Engineer"]
+
+    monkeypatch.setattr(jf, "http_get", fake_get({"example": FakeResponse(text="<p>new layout</p>")}))
+    with pytest.raises(ValueError, match="no job cards"):
+        jf.card_feed_jobs(CARD_CFG, LOG)
+
+
 # -- detection -------------------------------------------------------------------
 
 @pytest.mark.parametrize("url, kind", [

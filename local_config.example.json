@@ -15,5 +15,20 @@
       "categories": [1],
       "city_codes": {"100": "Haifa"}
     }
+  ],
+  "card_feeds": [
+    {
+      "company": "Example Company",
+      "page_url": "https://jobs.example.com/all/",
+      "page_domain": "jobs.example.com",
+      "country": "Israel",
+      "card": ".job",
+      "title": "h3",
+      "description": ".description",
+      "link": ".copy-link",
+      "link_attr": "data-copy",
+      "location_label": "Location",
+      "date_label": "Posted"
+    }
   ]
 }

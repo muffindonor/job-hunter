@@ -9,7 +9,7 @@ Tab:
                    longer written or read.
 
 Run manually:   python job_scraper.py
-Scheduled:      via run_scraper.bat + Windows Task Scheduler
+Scheduled:      via a .bat launcher + Windows Task Scheduler
 """
 
 import os
@@ -30,7 +30,7 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.parse import parse_qs, urldefrag, urljoin, urlparse
 
 import requests
 import gspread
@@ -46,7 +46,7 @@ try:
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support.ui import WebDriverWait
     from selenium.webdriver.support import expected_conditions as EC
-    from selenium.common.exceptions import TimeoutException, WebDriverException
+    from selenium.common.exceptions import TimeoutException
     SELENIUM_AVAILABLE = True
 except ImportError:
     SELENIUM_AVAILABLE = False
@@ -140,9 +140,14 @@ def make_progress_bar(screen):
     )
 
 
+def log_path(when: datetime) -> Path:
+    """The day's log file. The morning and evening runs share it."""
+    return Path("logs") / f"job_scraper_{when.strftime('%Y%m%d')}.log"
+
+
 def setup_logging(debug: bool = False, screen=None) -> logging.Logger:
     Path("logs").mkdir(exist_ok=True)
-    log_file = Path("logs") / f"job_scraper_{datetime.now().strftime('%Y%m%d')}.log"
+    log_file = log_path(datetime.now())
 
     handlers = [logging.FileHandler(log_file, encoding="utf-8")]
     if screen is not None:
@@ -194,9 +199,11 @@ def write_debug_report(
     run_start: datetime,
     duration,
     sheet_url: str,
+    log_offset: int = 0,
 ):
     """
-    Write a clean, human-readable debug report to debug_path.
+    Write a clean, human-readable debug report to debug_path. The scrape log in it
+    is this run's part of log_file: what was written after log_offset bytes.
 
     url_results status values:
       FAILED   -- could not scrape at all
@@ -302,7 +309,7 @@ def write_debug_report(
     ]
 
     if log_file.exists():
-        raw = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw = log_file.read_bytes()[log_offset:].decode("utf-8", errors="replace").splitlines()
         for line in raw:
             if not _is_noise(line):
                 lines.append(line)
@@ -388,7 +395,7 @@ JS_RENDERED_DOMAINS = LOCAL_CONFIG.get("js_rendered_domains", []) + [
 # Sheet tab names
 TAB_JUNIOR  = "Junior_Jobs"
 
-# Column order for both tabs
+# Column order of the sheet
 SHEET_COLUMNS = [
     "Date Posted", "Date Added", "Company", "Job Title",
     "Description", "Qualifications", "Location", "URL"
@@ -396,9 +403,6 @@ SHEET_COLUMNS = [
 
 # Column widths matching SHEET_COLUMNS order
 COL_WIDTHS = [110, 110, 150, 220, 480, 350, 140, 280]
-
-# AI fields that must not all be N/A (job quality gate)
-NA_ABORT_THRESHOLD = 3   # abort job entry if this many core fields are N/A
 
 OLLAMA_CONFIG = {
     "base_url": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
@@ -413,7 +417,7 @@ SW_KEYWORDS = {
     "web developer", "mobile developer", "ios developer", "android developer",
     "react", "angular", "vue", "node.js", "python developer", "java developer",
     ".net developer", "c# developer", "javascript", "typescript", "golang",
-    "kotlin", "swift", "flutter", "react native", "technical lead", "tech lead",
+    "kotlin", "swift", "flutter", "react native",
     "cloud", "devops", "sre", "site reliability", "platform engineer",
     "infrastructure engineer", "build engineer", "release engineer",
     "automation engineer", "ci/cd", "qa engineer", "test engineer", "sdet",
@@ -515,7 +519,7 @@ def clean_location(loc: str) -> str:
     return loc or "N/A"
 
 
-def clean_field(value: str, field_name: str = "") -> str:
+def clean_field(value: str) -> str:
     """Strip prompt leakage from description / qualifications fields."""
     if not value or value.strip() in ("N/A", ""):
         return "N/A"
@@ -678,6 +682,53 @@ def classify_role(title: str) -> str | None:
     # Unclassified: no junior OR senior signal. Keep in Junior_Jobs as a
     # potential entry-level role (e.g. plain "Software Engineer").
     return TAB_JUNIOR
+
+
+# Experience a posting asks for. A job that wants this many years or more is closed
+# to a junior, so it is dropped; up to two years is fine.
+MAX_YEARS_ALLOWED = 2
+
+_NUMBER_WORDS = {
+    "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "שלוש": 3, "שלושה": 3, "ארבע": 4, "ארבעה": 4, "חמש": 5, "חמישה": 5, "שש": 6, "שישה": 6,
+    "שבע": 7, "שבעה": 7, "שמונה": 8, "תשע": 9, "תשעה": 9, "עשר": 10, "עשרה": 10,
+}
+_NUMBER = r"\d{1,2}|" + "|".join(sorted(_NUMBER_WORDS, key=len, reverse=True))
+_YEARS_RE = re.compile(
+    rf"(?<![\w.])(?P<over>(?:over|more than|מעל)\s+)?(?P<lo>{_NUMBER})\s*\+?\s*"
+    rf"(?:(?:-|to|עד)\s*(?:{_NUMBER})\s*\+?\s*)?(?:years?|yrs?|שנים|שנות|שנה)(?!\w)", re.IGNORECASE)
+_UPPER_LIMIT_RE = re.compile(r"(?:up to|less than|under|at most|maximum|max|עד|פחות מ)\W*$", re.IGNORECASE)
+_EXPERIENCE_RE = re.compile(r"experience|ניסיון|hands-on|track record|expertise|background", re.IGNORECASE)
+_OPTIONAL_RE = re.compile(r"\b(?:advantage|plus|preferred|preferably|desirable|bonus|nice to have)\b"
+                          r"|יתרון|רצוי|עדיף", re.IGNORECASE)
+_SEGMENT_RE = re.compile(r"[\n•;]|(?<=[.!?])\s+")
+# A requirements field is often one comma-separated list; a decimal comma is left alone.
+_ITEM_RE = re.compile(_SEGMENT_RE.pattern + r"|,(?!\d)")
+
+
+def required_years(text: str, requirements_list: bool = False) -> int | None:
+    """The most years of experience the text asks for as a minimum, or None. A range
+    counts by its low end ("2-4 years" is 2) and "over 2 years" is 3. Skips sentences
+    that only call it an advantage, "up to" limits, and numbers over 10 (a company's age).
+
+    A number counts only next to experience wording, unless requirements_list says the
+    text is the job's requirements ("5+ years, Python"). There each comma-separated item
+    stands alone, so "Kubernetes an advantage" doesn't excuse the years before it."""
+    text = re.sub(r"\\(?=[^\w\s])", "", str(text or ""))   # markdown escapes: 0\-2
+    text = re.sub(r"[\u2010-\u2015\u2212~]", "-", text)    # every dash, and ~, as "-"
+    wanted = None
+    for segment in (_ITEM_RE if requirements_list else _SEGMENT_RE).split(text):
+        if not (requirements_list or _EXPERIENCE_RE.search(segment)) or _OPTIONAL_RE.search(segment):
+            continue
+        for m in _YEARS_RE.finditer(segment):
+            low = m["lo"].casefold()
+            years = int(low) if low.isdigit() else _NUMBER_WORDS[low]
+            if years > 10 or _UPPER_LIMIT_RE.search(segment[:m.start()]):
+                continue
+            years += bool(m["over"])
+            if wanted is None or years > wanted:
+                wanted = years
+    return wanted
 
 
 def normalize_date_posted(raw: str, reference: datetime) -> str:
@@ -1138,6 +1189,15 @@ def scrape_with_uc(url: str, log: logging.Logger):
         return text, soup
 
 
+def _enough_text(text, tier: str, log: logging.Logger) -> bool:
+    """Whether a tier's page has enough text to read jobs from; says so when it came up short."""
+    if text and len(text) >= MIN_CONTENT:
+        return True
+    if text:
+        log.info("[scrape] %s: only %d characters of text (need %d)", tier, len(text), MIN_CONTENT)
+    return False
+
+
 def scrape_page(url: str, log: logging.Logger):
     """
     Try requests -> Selenium -> undetected-chromedriver.
@@ -1162,7 +1222,7 @@ def scrape_page(url: str, log: logging.Logger):
             if text and len(text) >= MIN_CONTENT:
                 return text, soup
             return None, None
-        if text and len(text) >= MIN_CONTENT:
+        if _enough_text(text, "requests", log):
             if _is_shell_page(text):
                 log.info("[scrape] Shell page detected (no job vocabulary) -- escalating to Selenium")
             else:
@@ -1171,13 +1231,13 @@ def scrape_page(url: str, log: logging.Logger):
     # Attempt 2
     log.info("[scrape] Falling back to Selenium...")
     text, soup = scrape_with_selenium(url, log)
-    if text and len(text) >= MIN_CONTENT:
+    if _enough_text(text, "selenium", log):
         return text, soup
 
     # Attempt 3
     log.info("[scrape] Falling back to undetected-chromedriver...")
     text, soup = scrape_with_uc(url, log)
-    if text and len(text) >= MIN_CONTENT:
+    if _enough_text(text, "uc", log):
         return text, soup
 
     return None, None
@@ -1204,7 +1264,7 @@ Return ONLY a valid JSON object in this exact format -- no preamble, no markdown
       "title": "Exact job title as listed",
       "location": "City, Country. Use 'Remote' if remote. 'N/A' if not found.",
       "description": "1-2 sentence summary of what the role involves.",
-      "qualifications": "Key requirements comma-separated. 'N/A' if not found.",
+      "qualifications": "Key requirements comma-separated, including the years of experience asked for, as written (e.g. '3+ years'). 'N/A' if not found.",
       "date_posted": "Date in YYYY-MM-DD format if listed, otherwise 'N/A'",
       "ref": "The job's reference/ID number exactly as shown (e.g. 12345 from 'Job No. 12345'). 'N/A' if none."
     }}
@@ -1442,14 +1502,41 @@ def note_page_address(soup: BeautifulSoup, address: str) -> None:
         soup.insert(0, soup.new_tag("base", href=address))
 
 
+_SHARE_RE = re.compile(
+    r"(facebook\.com/(sharer|share)|linkedin\.com/(shareArticle|sharing/share-offsite)"
+    r"|whatsapp\.com/send|wa\.me/|(twitter|x)\.com/(intent/(tweet|post)|share)|(t|telegram)\.me/share)",
+    re.IGNORECASE)
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>]+")
+
+
+def _site(url: str) -> str:
+    return urlparse(url).netloc.lower().removeprefix("www.")
+
+
+def _share_target(href: str, base_url: str) -> str | None:
+    """The page a social share button shares, when it is on the page's own site.
+    Some career sites show a job's own address only in these buttons."""
+    for values in parse_qs(urlparse(href).query).values():
+        for value in values:
+            match = _URL_IN_TEXT_RE.search(value)
+            if match and _site(match.group()) == _site(base_url):
+                return match.group()
+    return None
+
+
 def page_links(root, base_url: str, page_url: str) -> list:
-    """(absolute url, link text in _norm_words form) for each link under root that leads off the page."""
+    """(absolute url, link text in _norm_words form) for each link under root that leads off the page.
+    A social share button counts as a link to the page it shares, or is ignored."""
     here = {_absolute_link(u, base_url).rstrip("/") for u in (page_url, base_url)}
     links = []
     for a in root.find_all("a", href=True):
         href = a["href"].strip()
         if not href or _SKIP_HREF_RE.match(href):
             continue
+        if _SHARE_RE.search(href):
+            href = _share_target(href, base_url)
+            if not href:
+                continue
         url = _absolute_link(href, base_url)
         if url.rstrip("/") not in here:
             links.append((url, _norm_words(a.get_text(" "))))
@@ -1578,23 +1665,14 @@ def assign_job_links(jobs: list, soup, page_url: str) -> int:
 # =============================================================================
 
 JOBSPY_CONFIG = {
-    # Search terms shared by Indeed, LinkedIn, Glassdoor, and Bayt.
-    "search_terms": {
-        TAB_JUNIOR:  "junior software engineer",
-    },
-    # Google Jobs needs its own freeform search string -- be very specific
-    # or it returns globally-mixed results.
-    "google_search_terms": {
-        TAB_JUNIOR:  "junior software engineer Israel Tel Aviv",
-    },
+    "search_term":    "junior software engineer",   # shared by every site
     "location":       "Israel",
     "country_indeed": "Israel",
-    "results_wanted": 30,   # per site per search term
+    "results_wanted": 30,   # per site
     "hours_old":      168,  # last 7 days
-
-    # Sites to query. ZipRecruiter excluded -- US-only inventory.
-    # linkedin_fetch_description fetches full descriptions (slower but worth it).
-    "sites":          ["indeed", "linkedin"],  # glassdoor=API auth required, bayt=403 on IL IP, google=no IL results
+    # Glassdoor needs API auth, Bayt answers 403 from an Israeli IP, Google Jobs
+    # returns nothing for Israel, and ZipRecruiter is US-only.
+    "sites":          ["indeed", "linkedin"],
 }
 
 
@@ -1646,16 +1724,15 @@ def _jobspy_row_to_job(row) -> dict:
     }
 
 
-def _jobspy_call(site: str, search_term: str, google_search_term: str,
-                 log: logging.Logger):
+def _jobspy_call(site: str, log: logging.Logger):
     """
-    Run a single JobSpy scrape for one site + search term.
+    Run a single JobSpy scrape for one site.
     Returns a DataFrame or None.
     """
     import warnings
     kwargs = dict(
         site_name          = [site],
-        search_term        = search_term,
+        search_term        = JOBSPY_CONFIG["search_term"],
         location           = JOBSPY_CONFIG["location"],
         results_wanted     = JOBSPY_CONFIG["results_wanted"],
         hours_old          = JOBSPY_CONFIG["hours_old"],
@@ -1666,29 +1743,20 @@ def _jobspy_call(site: str, search_term: str, google_search_term: str,
         kwargs["country_indeed"] = JOBSPY_CONFIG["country_indeed"]
 
     if site == "linkedin":
-        # Fetch full descriptions -- slower but gives qualifications text.
-        # JobSpy 1.2 renamed linkedin_fetch_description to fetch_description.
-        import inspect
-        params = inspect.signature(jobspy_scrape).parameters
-        kwargs["fetch_description" if "fetch_description" in params else "linkedin_fetch_description"] = True
-
-    if site == "google":
-        # Google ignores search_term and uses only google_search_term
-        kwargs["google_search_term"] = google_search_term
+        kwargs["fetch_description"] = True   # slower, but gives the full text
 
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             return jobspy_scrape(**kwargs)
     except Exception as e:
-        log.error("[jobspy] %s search failed for %r: %s", site.capitalize(), search_term, e)
+        log.error("[jobspy] %s search failed: %s", site.capitalize(), e)
         return None
 
 
 def run_jobspy(log: logging.Logger) -> list:
     """
-    Run JobSpy searches across Indeed, LinkedIn, Glassdoor, Google, and Bayt
-    for Israeli software engineering roles.
+    Run JobSpy searches on Indeed and LinkedIn for Israeli software roles.
     Returns a flat list of job dicts in filter_jobs() format.
     """
     if not JOBSPY_AVAILABLE:
@@ -1696,22 +1764,17 @@ def run_jobspy(log: logging.Logger) -> list:
         return []
 
     all_jobs = []
-    sites    = JOBSPY_CONFIG["sites"]
+    for site in JOBSPY_CONFIG["sites"]:
+        log.info("[jobspy] %s: searching %r ...", site.capitalize(), JOBSPY_CONFIG["search_term"])
+        df = _jobspy_call(site, log)
 
-    for tab, term in JOBSPY_CONFIG["search_terms"].items():
-        google_term = JOBSPY_CONFIG["google_search_terms"][tab]
+        if df is None or df.empty:
+            log.info("[jobspy]   No results")
+            continue
 
-        for site in sites:
-            log.info("[jobspy] %s: searching %r ...", site.capitalize(), term)
-            df = _jobspy_call(site, term, google_term, log)
-
-            if df is None or df.empty:
-                log.info("[jobspy]   No results")
-                continue
-
-            log.info("[jobspy]   %d raw results", len(df))
-            for _, row in df.iterrows():
-                all_jobs.append(_jobspy_row_to_job(row))
+        log.info("[jobspy]   %d raw results", len(df))
+        for _, row in df.iterrows():
+            all_jobs.append(_jobspy_row_to_job(row))
 
     log.info("[jobspy] Total raw jobs across all sites: %d", len(all_jobs))
     return all_jobs
@@ -1766,6 +1829,16 @@ def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: 
             skipped["old"] += 1
             continue
 
+        description    = clean_field(str(job.get("description",    "N/A")))
+        qualifications = clean_field(str(job.get("qualifications", "N/A")))
+
+        asked = (required_years(qualifications, requirements_list=True), required_years(description))
+        years = max((y for y in asked if y is not None), default=None)
+        if years is not None and years > MAX_YEARS_ALLOWED:
+            log.info("[filter] SKIP %d+ years:   %s", years, title)
+            skipped["years"] += 1
+            continue
+
         job_id = create_job_id(title, company, location)
         job_url = str(job.get("url", "")).strip()
         own_link = job_url.startswith("http") and job_url.rstrip("/") != source_url.strip().rstrip("/")
@@ -1781,17 +1854,11 @@ def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: 
             skipped["dup"] += 1
             continue
 
-        description    = clean_field(str(job.get("description",    "N/A")), "description")
-        qualifications = clean_field(str(job.get("qualifications", "N/A")), "qualifications")
-
         # Quality gate: skip hollow entries with no useful content at all
-        if description == "N/A" and qualifications == "N/A":
-            log.debug("[filter] Skipping hollow job (no description or qualifications): %s @ %s", title, company)
-            # Still save if we at least have a direct job URL (title + URL is useful)
-            job_url = str(job.get("url", "")).strip()
-            if not job_url or job_url == str(job.get("source_url", "")):
-                skipped["hollow"] += 1
-                continue
+        if description == "N/A" and qualifications == "N/A" and not job_url:
+            log.debug("[filter] Skipping hollow job (no description, qualifications or link): %s @ %s", title, company)
+            skipped["hollow"] += 1
+            continue
 
         if twin_mark and job_id not in existing_ids:
             existing_ids.add(twin_mark)   # first saved this run from this page, with its own link
@@ -1813,7 +1880,7 @@ def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: 
     if jobs:
         kept = len(results[TAB_JUNIOR])
         log.info("[filter] kept %d | %s", kept,
-                 " | ".join(f"{k} {skipped[k]}" for k in ("dup", "senior", "student", "non-IL", "non-SW", "old", "hollow")))
+                 " | ".join(f"{k} {skipped[k]}" for k in ("dup", "senior", "student", "years", "non-IL", "non-SW", "old", "hollow")))
     return results
 
 
@@ -1974,17 +2041,9 @@ def _build_url_hyperlink_request(ws, row_number: int, url: str) -> dict | None:
     }
 
 
-def _format_data_row(ws, row_number: int, log: logging.Logger):
-    """Format a single data row (kept for backward-compat; prefer batching)."""
-    try:
-        ws.spreadsheet.batch_update({"requests": _build_row_format_requests(ws, row_number)})
-    except Exception as e:
-        log.warning("[sheets] Row formatting failed: %s", e)
-
-
 def load_existing_ids(worksheets: dict, log: logging.Logger) -> set:
     """
-    Load existing job IDs from both tabs to prevent duplicates.
+    Load existing job IDs from the sheet's tabs to prevent duplicates.
     Reads Title (col 4), Company (col 3), Location (col 7) -- 1-based -- and,
     for the second key, the URL (col 8).
     """
@@ -2390,6 +2449,8 @@ def main():
     deadline = datetime.now() + timedelta(minutes=RUN_DEADLINE_MINUTES)
 
     screen = None if args.no_progress else screen_console()
+    log_file = log_path(datetime.now())
+    log_offset = log_file.stat().st_size if log_file.exists() else 0   # this run's log starts here
     log = setup_logging(args.debug, screen)
 
     # Kill any orphan Chrome/ChromeDriver processes from a previous interrupted run
@@ -2454,7 +2515,7 @@ def main():
             log.info("[jobspy] Kept after filtering: %d", n_saved)
             all_new[TAB_JUNIOR].extend(jobspy_categorized[TAB_JUNIOR])
             url_results.append({
-                "url":        "JobSpy (Indeed/LinkedIn/Glassdoor/Google/Bayt)",
+                "url":        "JobSpy (Indeed/LinkedIn)",
                 "status":     "SAVED" if n_saved > 0 else "FILTERED",
                 "jobs_found": len(jobspy_jobs),
                 "jobs_saved": n_saved,
@@ -2462,24 +2523,25 @@ def main():
     else:
         log.info("[jobspy] Skipped (--no-jobspy)")
 
-    # -- 5b. JSON job feeds configured in local_config.json ----------------------
+    # -- 5b. Job feeds configured in local_config.json ---------------------------
 
-    json_feeds = LOCAL_CONFIG.get("json_feeds", [])
-    for cfg in json_feeds:
-        label = f"{cfg.get('company', 'JSON')} job feed"
+    feeds = [(cfg, job_feeds.json_feed_jobs, "feed_url") for cfg in LOCAL_CONFIG.get("json_feeds", [])]
+    feeds += [(cfg, job_feeds.card_feed_jobs, "page_url") for cfg in LOCAL_CONFIG.get("card_feeds", [])]
+    for cfg, read_feed, url_key in feeds:
+        label = f"{cfg.get('company', 'Configured')} job feed"
         try:
-            feed_jobs = job_feeds.json_feed_jobs(cfg, log)
+            feed_jobs = read_feed(cfg, log)
         except Exception as e:
             log.error("[feed] %s: could not load: %s", label, e)
             url_results.append({"url": label, "status": "FAILED", "jobs_found": 0, "jobs_saved": 0})
             continue
-        categorized = filter_jobs(feed_jobs, existing_ids, log, source_url=cfg["feed_url"])
+        categorized = filter_jobs(feed_jobs, existing_ids, log, source_url=cfg[url_key])
         n_saved = len(categorized[TAB_JUNIOR])
         all_new[TAB_JUNIOR].extend(categorized[TAB_JUNIOR])
         url_results.append({"url": label, "status": "SAVED" if n_saved else "FILTERED",
                             "jobs_found": len(feed_jobs), "jobs_saved": n_saved, "via": "feed"})
 
-    feed_domains = {cfg.get("page_domain") for cfg in json_feeds}
+    feed_domains = {cfg.get("page_domain") for cfg, _, _ in feeds}
     feed_covered = [u for u in urls if urlparse(u).netloc.lower().removeprefix("www.") in feed_domains]
     if feed_covered:
         log.info("[urls] Skipping %d URL(s) covered by a direct feed: %s", len(feed_covered), ", ".join(feed_covered))
@@ -2644,8 +2706,7 @@ def main():
     debug_dir  = Path("debug")
     debug_dir.mkdir(exist_ok=True)
     debug_file = debug_dir / f"debug_{start_time.strftime('%Y%m%d_%H%M')}.txt"
-    log_file   = Path("logs") / f"job_scraper_{start_time.strftime('%Y%m%d')}.log"
-    write_debug_report(debug_file, url_results, log_file, start_time, duration, sheet_url)
+    write_debug_report(debug_file, url_results, log_file, start_time, duration, sheet_url, log_offset)
     print(f"  Debug report:   {debug_file}")
 
 

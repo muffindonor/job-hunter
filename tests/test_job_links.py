@@ -92,6 +92,31 @@ def test_unsure_cases_keep_the_listing_page():
     assert _links("<div><h3>QA Engineer</h3><p>Haifa</p></div>", ["QA Engineer"]) == [PAGE]
 
 
+def _share_buttons(job_id: str) -> str:
+    target = f"https%3A%2F%2Fcareers.example.com%2Fjobs%2F{job_id}%2F"
+    return (f'<a href="https://www.facebook.com/sharer/sharer.php?u={target}"></a>'
+            f'<a href="https://www.linkedin.com/shareArticle?mini=true&url={target}"></a>'
+            f'<a href="https://api.whatsapp.com/send?text={target}"></a>')
+
+
+def test_a_cards_share_buttons_give_the_jobs_own_address():
+    body = (f'<div><div><h3>QA Engineer</h3>{_share_buttons("11")}</div></div>'
+            f'<div><div><h3>Backend Developer</h3>{_share_buttons("12")}</div></div>')
+    assert _links(body, ["QA Engineer", "Backend Developer"]) == [
+        "https://careers.example.com/jobs/11/", "https://careers.example.com/jobs/12/"]
+
+
+def test_share_buttons_that_share_something_else_are_ignored():
+    # another site's address, or no address at all: never a job's link
+    body = ('<div><h3>QA Engineer</h3>'
+            '<a href="https://www.facebook.com/sharer/sharer.php?u=https%3A%2F%2Fother.example%2Fx"></a>'
+            '<a href="https://twitter.com/intent/tweet"></a></div>')
+    assert _links(body, ["QA Engineer"]) == [PAGE]
+    # a real link to a LinkedIn job is not a share button
+    body = '<div><h3>QA Engineer</h3><a href="https://www.linkedin.com/jobs/view/123">Apply</a></div>'
+    assert _links(body, ["QA Engineer"]) == ["https://www.linkedin.com/jobs/view/123"]
+
+
 def test_a_card_never_reaches_into_a_neighbours_card():
     # the first job has no link of its own; the climb must stop at the block that
     # also shows the second job instead of taking the second job's link
@@ -244,3 +269,13 @@ def test_existing_rows_give_both_keys():
     ids = js.load_existing_ids({"tab": Sheet()}, LOG)
     assert js.create_job_id("Junior QA Engineer", "Acme", "Haifa, Israel") in ids
     assert js.job_link_id("junior qa engineer", "https://acme.example/jobs/1") in ids
+
+
+def test_a_tier_that_returns_too_little_text_says_so(caplog):
+    log = logging.getLogger("test.short")
+    with caplog.at_level(logging.INFO, logger="test.short"):
+        assert js._enough_text("x" * js.MIN_CONTENT, "requests", log)
+        assert not js._enough_text("No Post Found", "selenium", log)
+        assert not js._enough_text(None, "uc", log)
+    assert [r.getMessage() for r in caplog.records] == [
+        f"[scrape] selenium: only 13 characters of text (need {js.MIN_CONTENT})"]

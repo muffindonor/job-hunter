@@ -17,9 +17,10 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
+from bs4 import BeautifulSoup
 
 try:  # browser-like TLS handshake: gets past some 403/520 answers without a browser
     from curl_cffi import requests as curl_requests
@@ -292,6 +293,53 @@ def json_feed_jobs(cfg: dict, log: logging.Logger) -> list:
             and (not categories or _feed_categories(j) & categories)]
     log.info("[feed] %s: %d of %d jobs in the configured areas/categories", cfg.get("company"), len(rows), len(feed))
     return rows
+
+
+# -- job cards in a listing page, configured in local_config.json ------------------
+# For career sites whose page holds every job in its own HTML, one block ("card")
+# each. Reading the cards gives each job's exact title and link, with no AI step.
+
+def _labelled(card, label: str) -> str:
+    """The value of a "label : value" line in the card, or ""."""
+    node = card.find(string=re.compile(rf"^\s*{re.escape(label)}\s*:")) if label else None
+    return node.split(":", 1)[1].strip() if node else ""
+
+
+def card_rows(page: str, cfg: dict) -> list:
+    rows = []
+    for card in BeautifulSoup(page, "html.parser").select(cfg["card"]):
+        title, link = card.select_one(cfg["title"]), card.select_one(cfg["link"])
+        url = link.get(cfg.get("link_attr", "href")) if link else None
+        if not title or not url:
+            continue
+        body = card.select_one(cfg["description"])
+        description, requirements = split_requirements(html_to_text(str(body or "")))
+        date = re.match(r"(\d{1,2})/(\d{1,2})/(\d{4})$", _labelled(card, cfg.get("date_label")))
+        rows.append(_row(title.get_text(" ", strip=True), cfg.get("company"),
+                         _place(_labelled(card, cfg.get("location_label")), cfg.get("country")),
+                         description, requirements,
+                         f"{date[3]}-{int(date[2]):02}-{int(date[1]):02}" if date else "",   # day/month/year
+                         urljoin(cfg["page_url"], url)))
+    return rows
+
+
+def card_feed_jobs(cfg: dict, log: logging.Logger) -> list:
+    """The page's jobs. Raises after one retry when it can't be read or holds no cards,
+    so a changed layout shows up as a failure and not as "no jobs"."""
+    for attempt in (1, 2):
+        try:
+            resp = http_get(cfg["page_url"], timeout=60)
+            rows = card_rows(resp.text, cfg) if resp.status_code < 400 else []
+            if rows:
+                log.info("[feed] %s: %d job(s) read from the page", cfg.get("company"), len(rows))
+                return rows
+            error = f"HTTP {resp.status_code}, no job cards found"
+        except Exception as e:
+            error = str(e)[:100]
+        if attempt == 1:
+            log.info("[feed] %s failed (%s) -- retrying once", cfg.get("company"), error)
+            time.sleep(FEED_RETRY_WAIT)
+    raise ValueError(error)
 
 
 # -- detection ---------------------------------------------------------------------
