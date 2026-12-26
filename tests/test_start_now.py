@@ -1,4 +1,4 @@
-"""The desktop shortcut's "start now". The scheduled task is faked."""
+"""start-scraper's "start now". The scheduled task is faked."""
 
 import os
 import time
@@ -57,7 +57,7 @@ def test_a_request_is_used_once_and_an_old_one_not_at_all():
     assert not js.START_REQUEST_PATH.exists()
 
 
-def test_the_shortcut_resumes_a_paused_run(monkeypatch):
+def test_start_scraper_resumes_a_paused_run(monkeypatch):
     monkeypatch.setattr(js, "running_game", lambda: "somegame.exe")
     monkeypatch.setattr(js, "_unload_ollama_model", lambda log: None)
     monkeypatch.setattr(js, "GAME_CHECK_INTERVAL", 0)

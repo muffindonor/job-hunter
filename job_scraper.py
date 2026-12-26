@@ -2327,7 +2327,7 @@ START_REQUEST_MAX_AGE = 600  # seconds; an older request was meant for an earlie
 
 
 def take_start_request() -> bool:
-    """Whether the desktop shortcut just asked for a start. Reading the request removes it."""
+    """Whether start-scraper just asked for a start. Reading the request removes it."""
     try:
         age = time.time() - START_REQUEST_PATH.stat().st_mtime
         START_REQUEST_PATH.unlink()
@@ -2337,7 +2337,7 @@ def take_start_request() -> bool:
 
 
 def _sleep_unless_asked_to_start(seconds: float) -> bool:
-    """Sleep, returning True as soon as the shortcut asks for a start."""
+    """Sleep, returning True as soon as start-scraper asks."""
     end = time.time() + seconds
     while True:
         if take_start_request():
@@ -2400,7 +2400,7 @@ def wait_while_gaming(log: logging.Logger, before_pause=None, deadline: datetime
                 return False
             if _sleep_unless_asked_to_start(GAME_CHECK_INTERVAL):
                 _gaming_override = True
-                log.info("[pause] Starting anyway, as asked from the desktop shortcut")
+                log.info("[pause] Starting anyway, as asked by start-scraper")
                 show_console()
                 return True
     finally:
@@ -2482,7 +2482,7 @@ def main():
     log_offset = log_file.stat().st_size if log_file.exists() else 0   # this run's log starts here
     log = setup_logging(args.debug, screen)
     if take_start_request():
-        log.info("[startup] Started from the desktop shortcut")
+        log.info("[startup] Started by start-scraper")
         _gaming_override = running_game() is not None   # asked for mid-game: don't ask again
         show_console()
 

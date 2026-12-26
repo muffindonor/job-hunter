@@ -1,6 +1,6 @@
-"""The desktop shortcut's "start now": resume a run paused for a game, or start one.
+"""What start-scraper does: resume a run paused for a game, or start one.
 
-Run it with pythonw, so no console window appears. It leaves a request file for the run
+start-scraper.vbs runs it with pythonw, so no console window appears. It leaves a request file for the run
 to read, and starts the scheduled task if no run is active."""
 
 import ctypes
