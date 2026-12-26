@@ -1,0 +1,4 @@
+# Only for the job agent (python -m agent); the scraper runs without these.
+mcp==2.4.1
+python-docx==1.2.0
+pypdf==7.4.2

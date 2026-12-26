@@ -18,7 +18,7 @@ An unattended Python pipeline that collects junior and entry-level software jobs
 2. **Reads platform data first**: when a career page runs on a hiring platform with public job data, the jobs are read from that data directly, with no scraping or AI step (see below).
 3. **Scrapes** every other career page with the cheapest method that works, escalating only when needed.
 4. **Extracts** title, location, description, qualifications and date posted from the page text with a local Ollama model (`qwen2.5:7b` by default), calling its HTTP API, then takes each job's own link from the page's HTML.
-5. **Filters**: software roles only (English and Hebrew keywords), Israeli locations only, seniors and leads rejected, jobs asking for 3 or more years of experience rejected, old postings dropped.
+5. **Filters**: software roles only (English and Hebrew keywords), Israeli locations only, seniors and leads rejected, jobs asking for 4 or more years of experience rejected, old postings dropped.
 6. **Deduplicates** against everything already in the sheet.
 7. **Writes** new rows to the `Junior_Jobs` tab, inserted at the top so it reads newest to oldest.
 8. **Reports**: every run writes a debug report that classifies each source as `SAVED`, `FILTERED`, `NO_JOBS`, `FAILED`, `SKIPPED` or `RESTING`, and marks sources read from platform data.
@@ -70,7 +70,7 @@ When that isn't certain (same-titled postings without a number, a card with seve
 
 ### Filtering and deduplication
 - **Role**: keyword match on the title (English and Hebrew); student/intern/trainee titles and senior/lead/principal/manager/architect titles are rejected, everything else goes to `Junior_Jobs`. (Student roles used to go to a `Student_Jobs` tab, which the scraper no longer writes or reads.)
-- **Experience**: a job whose description or qualifications ask for 3 or more years of experience is rejected, since it won't hire a junior. A range counts by its low end ("2-4 years" passes, "3-5" doesn't) and "over 2 years" counts as 3. Ignored: sentences that call it an advantage or preferred, "up to" limits, numbers over 10 (a company's age) and, in the description, years mentioned without the word experience. The qualifications field is the job's requirements list, so there a bare "5+ years" counts, and each comma-separated item is judged on its own. Hebrew is read too, including number words ("שלוש שנות ניסיון"). Jobs with no description text can't be judged and are kept.
+- **Experience**: a job whose description or qualifications ask for 4 or more years of experience is rejected, since it won't hire a junior. A range counts by its low end ("2-4 years" passes), except that one starting at 3 is rejected ("3-5 years") and "over 3 years" counts as 4. Ignored: sentences that call it an advantage or preferred, "up to" limits, numbers over 10 (a company's age) and, in the description, years mentioned without the word experience. The qualifications field is the job's requirements list, so there a bare "5+ years" counts, and each comma-separated item is judged on its own. Hebrew is read too, including number words ("שלוש שנות ניסיון"). Jobs with no description text can't be judged and are kept.
 - **Location**: Israeli city list, "Israel"/"ישראל", or an ISO `, IL` suffix. A few Israel-only sources skip the check, since the model often returns no location for them.
 - **Dates**: some ATS pages only show "Posted 3 Days Ago", which models tend to copy verbatim. `normalize_date_posted()` resolves it against the scrape timestamp, and falls back to `N/A` for "30+ Days Ago" instead of writing a misleadingly precise date.
 - **Dedup keys**: a job is a duplicate if either key is already in the sheet. IDs are recomputed from the sheet each run, so there is no separate state file.
@@ -92,6 +92,24 @@ When that isn't certain (same-titled postings without a number, a card with seve
 
 ### Debug report
 Each run writes `debug/debug_YYYYMMDD_HHMM.txt`, holding only that run's part of the day's log. When a scraping tier returns a page with too little text to read jobs from, the log says how many characters it got. From a real run: 374 raw jobs extracted, 30 saved, across 92 sources in 37 minutes (3 `SAVED`, 43 `FILTERED`, 41 `NO_JOBS`, 5 `FAILED`). The `FAILED` section lists the URLs worth fixing in `company_urls.txt`.
+
+Next to it, `debug/summary_YYYYMMDD_HHMM.json` holds the same run for a program to read: how it ended (`completed`, `failed`, `crashed` with the traceback, `cancelled`), how long it took, sources per status, failed sources, jobs the sheet refused, and the jobs saved. It is first written as `running`, so a run that was killed or lost power stays marked that way.
+
+## Job agent (`agent/`)
+Optional second step, run after the scraper with `python -m agent`. It reads each run's summary file and:
+
+1. **Screens** the new jobs in one call and drops the ones that are certainly wrong, such as a foreign location or another profession.
+2. **Reads the real posting** of each remaining job. The model gets a single tool, `open_page` (a small MCP server that reuses the scraper's page readers), and decides which links to follow, whether the job is relevant, and how to apply. A posting it can't judge is listed for a person to check.
+3. **Builds a one-page CV** for each relevant job. The model only picks numbered, pre-written bullets, projects and skills; code checks the choice against the rules, writes the `.docx` with the exact wording, exports it with Word and sends any failure back to the model. Every posting gets its own CV. When the very same posting turns up again (same title, and the same link or a similar text), it is only listed, with a command that makes a CV anyway (`python -m agent --cv <key>`). A CV that fails is tried again on the next two runs, and each error is written to `agent_data/cv_errors.log`.
+4. **Writes a web page per day** (`reports/index.html` is the newest): run health, each job with its requirements, gaps, CV and apply link, and what was left out and why.
+
+Each day's page has a **Log** tab with the tokens each step used. Tick **Applied** on the jobs you applied to, then press **Send** at the bottom: every ticked job is added to the applications sheet through wsJob, a separate tool. `agent/applied.py` does this. It is a small helper on `127.0.0.1` that only answers pages carrying its secret, and the agent starts it after each run. To have it from login, put a shortcut to `start_applied_helper.vbs` in the Windows Startup folder. A tick made while the helper is off waits in the browser.
+
+The model runs through [Claude Code](https://claude.com/claude-code)'s unattended mode with no built-in tools: no files and no shell. Pages are treated as untrusted: `open_page` refuses private network addresses, and an apply link is kept only if it was on a page the agent opened. Jobs wait for the next run when the model can't answer, and a notice at the top of the page says so. The page opens in the browser when the agent finishes, unless a game is running (`--no-open` turns that off).
+
+Setup: `pip install -r requirements-agent.txt`, then copy `agent_config.example.json` to `agent_config.json`. The CV step expects a private folder of CV rules and project entries that is not part of this repo.
+
+The scheduled task needs no administrator rights ("Run with highest privileges" off). Chrome runs with its sandbox on.
 
 ## Setup (Windows)
 

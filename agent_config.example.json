@@ -1,0 +1,18 @@
+{
+  "review_model": "sonnet",
+  "cv_model": "sonnet",
+  "start_day": "2026-01-01",
+  "run_times": ["07:00", "19:00"],
+  "wsjob": "C:/path/to/wsJob.py",
+  "cv_kit": "C:/path/to/cv-kit",
+  "cv_folder": "C:/path/to/cvs",
+  "cv_file_name": "Your Name CV",
+  "education_line": "2020 – 2024 | B.Sc. | Your College | Grades in Relevant courses: ",
+  "other_experience": [{"title": "Earlier Job (Company | 2018 – 2020)", "bullets": ["What you did there."]}],
+  "courses": ["Operating Systems (90)", "Databases (90)"],
+  "extra_skills": ["AI-assisted coding tools", "Git", "Linux"],
+  "project_titles": {
+    "my-project": {"name": "My Project", "rest": " – What It Is", "url": "https://github.com/me/my-project"},
+    "private-project": {"name": "Private Project", "rest": " – What It Is"}
+  }
+}

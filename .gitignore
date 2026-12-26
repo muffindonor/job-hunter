@@ -10,6 +10,10 @@ chrome/chrome-win64/
 chrome/chromedriver-win64/
 company_urls.txt
 dead_urls.md
+FUTURE_NOTES.md
+agent_config.json
+agent_data/
+reports/
 # Personal, local-only settings (see the *.example.* files)
 games.txt
 local_config.json
