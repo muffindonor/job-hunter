@@ -37,6 +37,7 @@ import gspread
 from bs4 import BeautifulSoup, Comment, NavigableString
 
 import job_feeds
+import title_judge
 
 # -- Optional Selenium --------------------------------------------------------
 try:
@@ -412,7 +413,7 @@ OLLAMA_CONFIG = {
 
 # Software engineering role keywords (title matching)
 SW_KEYWORDS = {
-    "software engineer", "software developer", "developer", "engineer", "programmer",
+    "member of technical staff", "software engineer", "software developer", "developer", "engineer", "programmer",
     "full stack", "fullstack", "frontend", "front-end", "backend", "back-end",
     "web developer", "mobile developer", "ios developer", "android developer",
     "react", "angular", "vue", "node.js", "python developer", "java developer",
@@ -422,6 +423,7 @@ SW_KEYWORDS = {
     "infrastructure engineer", "build engineer", "release engineer",
     "automation engineer", "ci/cd", "qa engineer", "test engineer", "sdet",
     "data engineer", "ml engineer", "machine learning", "ai engineer",
+    "data scientist", "research scientist",
     "embedded software", "firmware", "game developer", "security engineer",
     "embedded",
     # Hebrew -- matched as substrings, so attached prefixes (ל/ה/ו) still match
@@ -438,6 +440,18 @@ ISRAELI_CITIES = {
     "akko", "tiberias", "eilat", "caesarea", "rosh haayin", "nes ziona",
     "yokneam", "karmiel", "safed", "tzfat", "givat shmuel", "ra'anana",
 }
+
+# Short or easily-contained names, so they must stand alone ("omer" isn't in "Somerville")
+ISRAELI_PLACE_WORDS = re.compile(
+    r"\b(?:isr|omer|elad|hulon|yavne|ramat hasharon|migdal ha'?emek|airport city)\b"
+)
+# Hebrew names, matched as substrings so attached prefixes (ב/ל) still match
+ISRAELI_CITIES_HE = (
+    "ירושלים", "תל אביב", "חיפה", "פתח תקו", "ראשון לציון", "נתניה", "אשדוד", "אשקלון", "באר שבע",
+    "בני ברק", "חולון", "בת ים", "רמת גן", "רמת השרון", "רחובות", "הרצליה", "הרצלייה", "חדרה", "כפר סבא",
+    "מודיעין", "רעננה", "גבעתיים", "הוד השרון", "אור יהודה", "קריית", "קרית", "נצרת", "נהריה", "טבריה",
+    "אילת", "קיסריה", "ראש העין", "נס ציונה", "יקנעם", "כרמיאל", "מגדל העמק", "יבנה",
+)
 
 # Domains that are Israel-only job boards or career pages.
 # Jobs from these sources skip the location check -- the AI often returns N/A
@@ -457,13 +471,13 @@ JUNIOR_KEYWORDS = re.compile(
 
 # Keywords that identify a senior/leadership role -- excluded from Junior_Jobs
 SENIOR_KEYWORDS = re.compile(
-    r"\b(senior|sr\b|principal|staff|lead|director|manager|head of|architect|vp|chief|distinguished|fellow)\b",
+    r"\b(senior|sr\b|principal|(?<!technical )staff|lead|leaders?|ciso|director|manager|head of|architect|vp|chief|distinguished|fellow)\b",
     re.IGNORECASE
 )
 
 # Hebrew equivalents. No \b: Hebrew prefixes attach to the word ("לסטודנט").
 STUDENT_KEYWORDS_HE = re.compile(r"סטודנט|מתמחה|התמחות")
-SENIOR_KEYWORDS_HE  = re.compile(r"בכיר|ראש צוות|מנהל|ארכיטקט")
+SENIOR_KEYWORDS_HE  = re.compile(r"בכיר|ראש(?:[./]ת)? צוות|ר\"צ|מוביל(?:[./](?:ה|ת))? צוות|מנהל|ארכיטקט")
 JUNIOR_KEYWORDS_HE  = re.compile(r"ג'וניור|ג׳וניור|זוטר|ללא ניסיון")
 
 # ATS platforms where the hiring company name lives in the URL path, not the domain.
@@ -651,12 +665,17 @@ def is_israeli_location(location: str, source_domain: str = "") -> bool:
     # e.g. "Tel-Aviv, IL" -- safe as a suffix check, won't match "Brazil" etc.
     if loc.endswith(", il") or loc.endswith(" il"):
         return True
-    return any(city in loc for city in ISRAELI_CITIES)
+    plain = " ".join(loc.replace("-", " ").replace("־", " ").split())   # "Ramat-Gan" = "Ramat Gan"
+    return (any(city in loc or city in plain for city in ISRAELI_CITIES)
+            or bool(ISRAELI_PLACE_WORDS.search(plain))
+            or any(city in plain for city in ISRAELI_CITIES_HE))
 
 
 def title_can_pass(title: str) -> bool:
     """Cheap title-only check, so feeds skip fetching full postings that filter_jobs would reject."""
-    return is_software_role(title) and classify_role(title) is not None
+    return classify_role(title) is not None and (
+        is_software_role(title)
+        or title_judge.is_software(title, "", OLLAMA_CONFIG, logging.getLogger("job_scraper")))
 
 
 def is_student_role(title: str) -> bool:
@@ -685,8 +704,9 @@ def classify_role(title: str) -> str | None:
 
 
 # Experience a posting asks for. A job that wants this many years or more is closed
-# to a junior, so it is dropped; up to two years is fine.
-MAX_YEARS_ALLOWED = 2
+# to a junior, so it is dropped; up to three years is fine,
+# but not a range that starts there ("3-5 years").
+MAX_YEARS_ALLOWED = 3
 
 _NUMBER_WORDS = {
     "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
@@ -696,7 +716,7 @@ _NUMBER_WORDS = {
 _NUMBER = r"\d{1,2}|" + "|".join(sorted(_NUMBER_WORDS, key=len, reverse=True))
 _YEARS_RE = re.compile(
     rf"(?<![\w.])(?P<over>(?:over|more than|מעל)\s+)?(?P<lo>{_NUMBER})\s*\+?\s*"
-    rf"(?:(?:-|to|עד)\s*(?:{_NUMBER})\s*\+?\s*)?(?:years?|yrs?|שנים|שנות|שנה)(?!\w)", re.IGNORECASE)
+    rf"(?:(?:-|to|עד)\s*(?P<hi>{_NUMBER})\s*\+?\s*)?(?:years?|yrs?|שנים|שנות|שנה)(?!\w)", re.IGNORECASE)
 _UPPER_LIMIT_RE = re.compile(r"(?:up to|less than|under|at most|maximum|max|עד|פחות מ)\W*$", re.IGNORECASE)
 _EXPERIENCE_RE = re.compile(r"experience|ניסיון|hands-on|track record|expertise|background", re.IGNORECASE)
 _OPTIONAL_RE = re.compile(r"\b(?:advantage|plus|preferred|preferably|desirable|bonus|nice to have)\b"
@@ -708,7 +728,8 @@ _ITEM_RE = re.compile(_SEGMENT_RE.pattern + r"|,(?!\d)")
 
 def required_years(text: str, requirements_list: bool = False) -> int | None:
     """The most years of experience the text asks for as a minimum, or None. A range
-    counts by its low end ("2-4 years" is 2) and "over 2 years" is 3. Skips sentences
+    counts by its low end ("2-4 years" is 2), except that one starting at the limit wants
+    more than the limit ("3-5 years" is 4); "over 2 years" is 3. Skips sentences
     that only call it an advantage, "up to" limits, and numbers over 10 (a company's age).
 
     A number counts only next to experience wording, unless requirements_list says the
@@ -726,6 +747,9 @@ def required_years(text: str, requirements_list: bool = False) -> int | None:
             if years > 10 or _UPPER_LIMIT_RE.search(segment[:m.start()]):
                 continue
             years += bool(m["over"])
+            high = (m["hi"] or "0").casefold()
+            if years == MAX_YEARS_ALLOWED and (int(high) if high.isdigit() else _NUMBER_WORDS[high]) > years:
+                years += 1
             if wanted is None or years > wanted:
                 wanted = years
     return wanted
@@ -778,10 +802,8 @@ def _build_chrome_options() -> Options:
     opts = Options()
     opts.binary_location = CHROME_EXE
     opts.add_argument("--headless=new")
-    opts.add_argument("--no-sandbox")
     opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("--disable-gpu")
-    opts.add_argument("--ignore-certificate-errors")
     opts.add_argument("--window-size=1920,1080")
     opts.add_argument(f"--user-agent={HEADERS['User-Agent']}")
     opts.add_argument("--disable-logging")
@@ -1049,14 +1071,20 @@ def _uc_driver(log: logging.Logger):
     driver = None
     driver_pid = None
 
-    opts = uc.ChromeOptions()
-    opts.add_argument("--no-sandbox")
+    class SandboxedOptions(uc.ChromeOptions):
+        """uc adds --no-sandbox even with no_sandbox=False."""
+        def add_argument(self, argument):
+            if argument != "--no-sandbox":
+                super().add_argument(argument)
+
+    opts = SandboxedOptions()
     opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("--window-size=1920,1080")
 
     driver = uc.Chrome(
         options=opts,
         headless=True,
+        no_sandbox=False,
         driver_executable_path=CHROMEDRIVER_EXE,
         browser_executable_path=CHROME_EXE,
         version_main=_get_chrome_major_version(log),
@@ -1801,7 +1829,11 @@ def filter_jobs(jobs: list, existing_ids: set, log: logging.Logger, source_url: 
         if not title:
             continue
 
-        if not is_software_role(title):
+        # The keyword list first; the local model gets a say on what it turns down,
+        # unless the job is out anyway (student, senior, abroad).
+        if not is_software_role(title) and not (
+                classify_role(title) and is_israeli_location(location, source_domain)
+                and title_judge.is_software(title, company, OLLAMA_CONFIG, log)):
             log.info("[filter] SKIP non-SW:     %s", title)
             skipped["non-SW"] += 1
             continue
@@ -2072,11 +2104,12 @@ def load_existing_ids(worksheets: dict, log: logging.Logger) -> set:
     return existing
 
 
-def save_jobs_to_tab(ws, jobs: list, tab_name: str, log: logging.Logger):
+def save_jobs_to_tab(ws, jobs: list, tab_name: str, log: logging.Logger) -> list:
     """Insert new jobs at the top of a tab (row 2, right after the header) in batches,
-    so the sheet always reads newest-to-oldest, then format all new rows in ONE batch_update call."""
+    so the sheet always reads newest-to-oldest, then format all new rows in ONE batch_update call.
+    Returns the jobs that were written, in the given order."""
     if not jobs:
-        return
+        return []
 
     log.info("[sheets] Saving %d jobs to %s...", len(jobs), tab_name)
     key_order = ["date_posted", "date_added", "company", "title",
@@ -2088,10 +2121,13 @@ def save_jobs_to_tab(ws, jobs: list, tab_name: str, log: logging.Logger):
     # still matches `rows`' original order, sitting as one block above the existing rows.
     BATCH = 10
     batches = [rows[i:i + BATCH] for i in range(0, len(rows), BATCH)]
+    written = []
     for idx, batch in enumerate(reversed(batches)):
+        start = (len(batches) - 1 - idx) * BATCH
         for attempt in range(3):
             try:
                 ws.insert_rows(batch, row=2, value_input_option="RAW")
+                written = jobs[start:start + BATCH] + written
                 break
             except gspread.exceptions.APIError as e:
                 if "429" in str(e):
@@ -2128,7 +2164,10 @@ def save_jobs_to_tab(ws, jobs: list, tab_name: str, log: logging.Logger):
         except Exception as e:
             log.warning("[sheets] Batch row formatting failed: %s", e)
 
+    if len(written) < len(jobs):
+        log.error("[sheets] %d of %d jobs were NOT written to %s", len(jobs) - len(written), len(jobs), tab_name)
     log.info("[sheets] Done saving to %s", tab_name)
+    return written
 
 
 # =============================================================================
@@ -2182,11 +2221,15 @@ def kill_orphan_chromes(log: logging.Logger) -> None:
     targets = ("chrome.exe", "chromedriver.exe")
     killed = 0
     for name in targets:
-        result = subprocess.run(
-            ["taskkill", "/F", "/IM", name, "/T"],
-            capture_output=True,
-            timeout=10,
-        )
+        try:
+            result = subprocess.run(
+                ["taskkill", "/F", "/IM", name, "/T"],
+                capture_output=True,
+                timeout=10,
+            )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            log.warning("[startup] Could not clean up %s: %s", name, e)
+            continue
         # returncode 128 = "process not found" -- that's fine, nothing to kill
         if result.returncode == 0:
             killed += 1
@@ -2296,11 +2339,23 @@ def game_executables() -> set:
     return _game_exes_cache
 
 
+_last_processes = set()
+
+
 def running_process_names() -> set:
+    """Names of the running processes. When Windows doesn't answer (tasklist can hang on a
+    busy PC), returns the previous answer, so one slow check neither ends the run nor a pause."""
+    global _last_processes
     if sys.platform != "win32":
         return set()
-    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=30).stdout
-    return {line.split('","', 1)[0].strip('"').lower() for line in out.splitlines() if line.startswith('"')}
+    try:
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=30).stdout
+    except (subprocess.TimeoutExpired, OSError) as e:
+        logging.getLogger("job_scraper").warning("[pause] Could not list processes: %s", e)
+        return _last_processes
+    _last_processes = {line.split('","', 1)[0].strip('"').lower()
+                       for line in out.splitlines() if line.startswith('"')}
+    return _last_processes
 
 
 def running_game(games: set = None, processes: set = None):
@@ -2460,8 +2515,62 @@ def update_run_state(state: dict, url_results: list, urls: list, today: date) ->
     return state
 
 
+# -- Run summary: one JSON file per run, for whatever watches the scraper ---------------
+
+SUMMARY_DIR = Path(__file__).parent / "debug"
+_run = None   # the current run's facts; set by main() and closed by run()
+
+
+def write_run_summary(run: dict, status: str, error: str = None) -> None:
+    """Write debug/summary_YYYYMMDD_HHMM.json. It is written with status "running" at the
+    start, so a run that was killed or lost power leaves that status behind."""
+    results = run["url_results"]
+    now = datetime.now().astimezone()
+    summary = {
+        "status": status,   # running | completed | failed (couldn't start) | crashed | cancelled
+        "error": error,
+        "started": run["started"].isoformat(timespec="seconds"),
+        "finished": None if status == "running" else now.isoformat(timespec="seconds"),
+        "duration_s": round((now - run["started"]).total_seconds()),
+        "sources": dict(Counter(r["status"] for r in results)),
+        "jobs_found": sum(r["jobs_found"] for r in results),
+        "jobs_saved": len(run["saved"]),
+        "jobs_not_written": run["not_written"],   # passed the filters, but the sheet refused them
+        "failed_sources": [r["url"] for r in results if r["status"] == "FAILED"],
+        "jobs": run["saved"],
+    }
+    path = SUMMARY_DIR / f"summary_{run['started']:%Y%m%d_%H%M}.json"
+    try:
+        SUMMARY_DIR.mkdir(exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as e:   # never lose a run over its summary
+        logging.getLogger("job_scraper").warning("[summary] Could not write %s: %s", path.name, e)
+
+
+def run() -> int:
+    """Run main() and record how it ended. Returns the exit code."""
+    status, error, code = "completed", None, 0
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        status = "cancelled"
+    except SystemExit as e:
+        if e.code:
+            status, code = "failed", 1
+            error = e.code if isinstance(e.code, str) else None
+    except Exception:
+        status, code, error = "crashed", 1, traceback.format_exc()
+        logging.getLogger("job_scraper").error("Unexpected error:\n%s", error)
+    if _run:
+        write_run_summary(_run, status, error)
+    return code
+
+
 def main():
-    global _gaming_override
+    global _run, _gaming_override
     parser = argparse.ArgumentParser(description="Automated job listings scraper -> Google Sheets")
     parser.add_argument("--sheet", default="job-scrapper",
                         help="Google Sheet name or URL (default: job-scrapper)")
@@ -2481,6 +2590,9 @@ def main():
     log_file = log_path(datetime.now())
     log_offset = log_file.stat().st_size if log_file.exists() else 0   # this run's log starts here
     log = setup_logging(args.debug, screen)
+    url_results = []
+    _run = {"started": datetime.now().astimezone(), "url_results": url_results, "saved": [], "not_written": 0}
+    write_run_summary(_run, "running")
     if take_start_request():
         log.info("[startup] Started by start-scraper")
         _gaming_override = running_game() is not None   # asked for mid-game: don't ask again
@@ -2506,7 +2618,7 @@ def main():
         log.error("[startup] Cannot reach Ollama at %s", OLLAMA_CONFIG["base_url"])
         log.error("  Run: ollama serve")
         log.error("  Then: ollama pull %s", OLLAMA_CONFIG["model"])
-        sys.exit(1)
+        sys.exit("Cannot reach Ollama")
 
     # -- 2. Google Sheets ------------------------------------------------------
     log.info("[startup] Connecting to Google Sheets...")
@@ -2518,7 +2630,7 @@ def main():
         log.info("[startup] Sheet ready: %s", sheet_url)
     except Exception as e:
         log.error("[startup] Google Sheets error: %s", e)
-        sys.exit(1)
+        sys.exit(f"Google Sheets error: {e}")
 
     worksheets = {TAB_JUNIOR: ws_junior}
 
@@ -2529,13 +2641,12 @@ def main():
     urls = load_urls(args.urls, log)
     if not urls:
         log.error("[startup] No URLs to scrape. Add URLs to %s", args.urls)
-        sys.exit(1)
+        sys.exit("No URLs to scrape")
 
     # -- 5. JobSpy / Indeed search ---------------------------------------------
     start_time = datetime.now()
     all_new = {TAB_JUNIOR: []}
     failed_urls = []
-    url_results = []
 
     if not getattr(args, "no_jobspy", False):
         jobspy_jobs = run_jobspy(log)
@@ -2611,8 +2722,11 @@ def main():
 
     def save_pending():
         for tab, ws in worksheets.items():
-            save_jobs_to_tab(ws, all_new[tab][saved_upto[tab]:], tab, log)
+            pending = all_new[tab][saved_upto[tab]:]
+            written = save_jobs_to_tab(ws, pending, tab, log)
             saved_upto[tab] = len(all_new[tab])
+            _run["saved"] += written
+            _run["not_written"] += len(pending) - len(written)
 
     global _status_hook
     bar = make_progress_bar(screen)
@@ -2744,11 +2858,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\nCancelled.")
-        sys.exit(0)
-    except Exception:
-        logging.getLogger("job_scraper").error("Unexpected error:\n%s", traceback.format_exc())
-        sys.exit(1)
+    sys.exit(run())

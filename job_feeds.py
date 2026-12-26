@@ -390,6 +390,25 @@ def detect_feed(url: str, page_html: str = None):
     return None
 
 
+# Links that name one company's board on a platform.
+_BOARD_LINK_RES = (
+    re.compile(r"comeet\.com?/jobs/([A-Za-z0-9_.-]+/[0-9A-F]{2}\.[0-9A-F]{3})", re.I),
+    re.compile(r"jobs\.ashbyhq\.com/([A-Za-z0-9_.%-]+)"),
+    re.compile(r"(?:boards|job-boards)(?:\.eu)?\.greenhouse\.io/(?:embed/job_board(?:/js)?\?for=)?([A-Za-z0-9_-]+)"),
+    re.compile(r"jobs\.(?:eu\.)?lever\.co/([A-Za-z0-9_-]+)"),
+    re.compile(r"(?:careers|jobs)\.smartrecruiters\.com/([A-Za-z0-9]+)"),
+)
+
+
+def links_many_boards(page_html: str) -> bool:
+    """True when the page links to several companies' boards: a job board or directory,
+    not one company's career page, so none of those boards stands for the page."""
+    boards = {(i, ident.lower()) for i, pattern in enumerate(_BOARD_LINK_RES)
+              for ident in pattern.findall(page_html)
+              if ident.lower() not in ("embed", "v1", "api")}
+    return len(boards) > 2
+
+
 def fetch_feed_jobs(url: str, log: logging.Logger, title_ok=lambda t: True):
     """Jobs for url read straight from its hiring platform, or None to fall back to scraping."""
     try:
@@ -397,6 +416,9 @@ def fetch_feed_jobs(url: str, log: logging.Logger, title_ok=lambda t: True):
         if found is None:
             resp = http_get(url, timeout=15)
             if resp.status_code >= 400:
+                return None
+            if links_many_boards(resp.text):
+                log.info("[feed] Page links to several companies' boards -- scraping the page itself")
                 return None
             found = detect_feed(url, resp.text)
         if found is None:

@@ -304,7 +304,9 @@ def test_filter_jobs_drops_hollow_entries_without_a_direct_url():
 @pytest.mark.parametrize("text, expected", [
     ("3+ years of experience in Python", 3),
     ("At least 3 years of experience", 3),
-    ("* 3\\-5 years of hands\\-on experience", 3),          # markdown-escaped dash; a range counts by its low end
+    ("* 3\\-5 years of hands\\-on experience", 4),          # markdown-escaped dash; starts at the limit, wants more
+    ("3 to 8 years of experience", 4),
+    ("2-4 years of experience", 2),                          # any other range counts by its low end
     ("Minimum 5 yrs experience in C++", 5),
     ("Over 2 years of experience", 3),                        # "over 2" means 3 or more
     ("more than 4 years' experience", 5),
@@ -359,12 +361,12 @@ def test_filter_jobs_reads_bare_years_in_qualifications_only():
     assert [j["title"] for j in kept] == ["Backend Developer"]
 
 
-def test_filter_jobs_rejects_jobs_asking_for_three_or_more_years():
+def test_filter_jobs_rejects_jobs_asking_for_four_or_more_years():
     jobs = [
-        _job(title="Backend Developer", qualifications="3+ years of experience in Python",
+        _job(title="Backend Developer", qualifications="4+ years of experience in Python",
              url="https://acme.example/jobs/1"),
         _job(title="Data Engineer", description="At least 5 years of experience", url="https://acme.example/jobs/2"),
-        _job(title="Frontend Developer", qualifications="1-2 years of experience", url="https://acme.example/jobs/3"),
+        _job(title="Frontend Developer", qualifications="3+ years of experience", url="https://acme.example/jobs/3"),
         _job(title="QA Engineer", qualifications="Experience with Selenium is an advantage (3 years)",
              url="https://acme.example/jobs/4"),
     ]

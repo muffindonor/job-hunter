@@ -16,3 +16,6 @@ def no_real_windows(monkeypatch, tmp_path):
     monkeypatch.setattr(js, "show_console", lambda: None)
     monkeypatch.setattr(js, "_gaming_override", False)
     monkeypatch.setattr(js, "START_REQUEST_PATH", tmp_path / "start_now.request")
+    # No real model in tests, and no test titles in the real decision log
+    monkeypatch.setattr(js.title_judge, "LOG_PATH", tmp_path / "title_decisions.jsonl")
+    monkeypatch.setattr(js.title_judge, "ask", lambda title, config: "NO")
