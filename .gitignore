@@ -9,10 +9,12 @@ run_job_scraper.bat
 chrome/chrome-win64/
 chrome/chromedriver-win64/
 company_urls.txt
+dead_urls.md
 # Personal, local-only settings (see the *.example.* files)
 games.txt
 local_config.json
 run_state.json
+start_now.request
 
 
 .pytest_cache/

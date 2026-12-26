@@ -2322,6 +2322,30 @@ def _unload_ollama_model(log: logging.Logger) -> None:
 START_PROMPT_TIMEOUT = 300  # seconds the "start now?" box stays up before it counts as "no"
 _gaming_override = False    # set when the user chose to run despite a game; lasts for this run
 _status_hook = None         # set by main(): shows the pause on the progress bar
+START_REQUEST_PATH = Path(__file__).parent / "start_now.request"  # written by start_now.py
+START_REQUEST_MAX_AGE = 600  # seconds; an older request was meant for an earlier run
+
+
+def take_start_request() -> bool:
+    """Whether the desktop shortcut just asked for a start. Reading the request removes it."""
+    try:
+        age = time.time() - START_REQUEST_PATH.stat().st_mtime
+        START_REQUEST_PATH.unlink()
+    except OSError:
+        return False
+    return age < START_REQUEST_MAX_AGE
+
+
+def _sleep_unless_asked_to_start(seconds: float) -> bool:
+    """Sleep, returning True as soon as the shortcut asks for a start."""
+    end = time.time() + seconds
+    while True:
+        if take_start_request():
+            return True
+        left = end - time.time()
+        if left <= 0:
+            return False
+        time.sleep(min(2, left))
 
 
 def ask_to_start_now(timeout_s: int = START_PROMPT_TIMEOUT) -> bool:
@@ -2374,7 +2398,11 @@ def wait_while_gaming(log: logging.Logger, before_pause=None, deadline: datetime
             if deadline is not None and datetime.now() >= deadline:
                 log.info("[pause] Game still running at the run's time limit -- ending this run")
                 return False
-            time.sleep(GAME_CHECK_INTERVAL)
+            if _sleep_unless_asked_to_start(GAME_CHECK_INTERVAL):
+                _gaming_override = True
+                log.info("[pause] Starting anyway, as asked from the desktop shortcut")
+                show_console()
+                return True
     finally:
         _set_status(None)
     log.info("[pause] Resuming after %d min", (time.time() - paused_at) // 60)
@@ -2433,6 +2461,7 @@ def update_run_state(state: dict, url_results: list, urls: list, today: date) ->
 
 
 def main():
+    global _gaming_override
     parser = argparse.ArgumentParser(description="Automated job listings scraper -> Google Sheets")
     parser.add_argument("--sheet", default="job-scrapper",
                         help="Google Sheet name or URL (default: job-scrapper)")
@@ -2452,6 +2481,10 @@ def main():
     log_file = log_path(datetime.now())
     log_offset = log_file.stat().st_size if log_file.exists() else 0   # this run's log starts here
     log = setup_logging(args.debug, screen)
+    if take_start_request():
+        log.info("[startup] Started from the desktop shortcut")
+        _gaming_override = running_game() is not None   # asked for mid-game: don't ask again
+        show_console()
 
     # Kill any orphan Chrome/ChromeDriver processes from a previous interrupted run
     kill_orphan_chromes(log)
