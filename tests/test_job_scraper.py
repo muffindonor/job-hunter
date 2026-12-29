@@ -372,3 +372,23 @@ def test_filter_jobs_rejects_jobs_asking_for_four_or_more_years():
     ]
     kept = js.filter_jobs(jobs, set(), LOG)[js.TAB_JUNIOR]
     assert [j["title"] for j in kept] == ["Frontend Developer", "QA Engineer"]
+
+
+def test_architect_is_judged_by_experience_not_by_title():
+    assert js.classify_role("AI Storage Software Architect") == js.TAB_JUNIOR
+    assert js.is_software_role("AI Storage Software Architect")
+    assert js.classify_role("ארכיטקט/ית תוכנה") == js.TAB_JUNIOR
+    for title in ("Senior Software Architect", "Principal Cloud Architect", "ארכיטקט/ית ראשי/ת", "ארכיטקט/ית ענן בכיר/ה"):
+        assert js.classify_role(title) is None
+    job = {"title": "Software Architect", "company": "Acme", "location": "Haifa, Israel", "description": "Storage systems",
+           "url": "https://acme.example/jobs/1", "date_posted": "N/A"}
+    kept = lambda asked: len(js.filter_jobs([dict(job, qualifications=asked)], set(), LOG)[js.TAB_JUNIOR])
+    assert kept("0-2 years of experience") == 1
+    assert kept("8+ years of experience") == 0
+
+
+def test_over_ten_years_counts_only_in_the_requirements():
+    assert js.required_years("12+ years of experience in large scale projects", requirements_list=True) == 12
+    assert js.required_years("12+ years of experience in large scale projects") is None
+    assert js.required_years("A company with 15 years behind it", requirements_list=True) is None
+    assert js.required_years("Acme has 25 years of experience", requirements_list=True) is None

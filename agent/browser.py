@@ -46,7 +46,7 @@ def links_of(soup, url: str) -> list:
 def read_page(url: str) -> dict:
     """{"url", "text", "links"} or {"url", "error"}."""
     import job_scraper as js
-    # The scraper's clean-up closes every Chrome window, the user's own too. Not while they work.
+    # The scraper's clean-up would also close the browsers of a scraper run in progress.
     js.kill_orphan_chromes = lambda log: None
     log = logging.getLogger("agent.browser")
     if not is_public(url):

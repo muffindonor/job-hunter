@@ -235,3 +235,57 @@ def test_json_feed_row_uses_city_codes_and_requirements():
     row = jf.json_feed_row(job, cfg)
     assert (row["location"], row["description"], row["qualifications"]) == ("Haifa, Israel", "Build firmware", "C")
     assert row["url"] == "https://careers.acme.example/job/?id=7" and row["date_posted"] == "2026-11-03"
+
+
+def _big_board(monkeypatch, n, refuse_after=None):
+    """A Workday board with n jobs, newest first; returns the postings opened."""
+    opened, asked = [], []
+    monkeypatch.setattr(jf.time, "sleep", lambda s: None)
+
+    def listing(url, body, **kw):
+        asked.append(body["offset"])
+        jobs = [{"title": f"Engineer {i}", "externalPath": f"/job/{i}"} for i in range(n)]
+        page = {"total": n if body["offset"] == 0 else 0, "jobPostings": jobs[body["offset"]:body["offset"] + 20]}
+        return type("R", (), {"json": lambda self: page})()
+
+    def posting(url, **kw):
+        if refuse_after is not None and len(opened) >= refuse_after:
+            return type("R", (), {"status_code": 429, "text": "<html>", "json": lambda self: json.loads("<html>")})()
+        opened.append(url.rsplit("/", 1)[1])
+        return type("R", (), {"json": lambda self: {"jobPostingInfo": {"title": "Engineer", "location": "Israel"}}})()
+    monkeypatch.setattr(jf, "http_post_json", listing)
+    monkeypatch.setattr(jf, "http_get", posting)
+    return opened, asked
+
+
+def _newest(n, seen, title_ok=lambda t: True):
+    return jf.workday_jobs("acme.wd5.myworkdayjobs.com", "acme", "Site", {"x": ["1"]}, title_ok, newest=n, seen=seen)
+
+
+def test_newest_only_reads_the_latest_jobs_and_opens_each_once(monkeypatch):
+    opened, asked = _big_board(monkeypatch, 300)
+    seen = {"/job/3", "/job/gone"}
+    rows = _newest(50, seen, title_ok=lambda t: int(t.split()[1]) % 10 == 3)
+    assert asked == [0, 20, 40]                       # past page 2, though its "total" is 0
+    assert opened == ["13", "23", "33", "43"] and len(rows) == 4
+    assert seen == {"/job/3", "/job/13", "/job/23", "/job/33", "/job/43"}   # the closed one is forgotten
+    assert _newest(50, seen, title_ok=lambda t: int(t.split()[1]) % 10 == 3) == [] and len(opened) == 4
+
+
+def test_newest_only_keeps_what_it_read_when_the_site_refuses(monkeypatch):
+    opened, _ = _big_board(monkeypatch, 5, refuse_after=2)
+    seen = set()
+    assert len(_newest(40, seen)) == 2
+    assert seen == {"/job/0", "/job/1"}               # the other three are opened next run
+
+
+def test_newest_only_reaches_workday_from_the_url(monkeypatch):
+    opened, asked = _big_board(monkeypatch, 100)
+    seen = set()
+    rows = jf.fetch_feed_jobs("https://acme.wd5.myworkdayjobs.com/Site?x=1", LOG, newest=20, seen=seen)
+    assert asked == [0] and len(rows) == len(seen) == 20
+
+
+def test_split_requirements_at_what_we_need_to_see():
+    text = "About the team.\nWhat we need to see:\n4+ years of relevant working experience."
+    assert jf.split_requirements(text) == ("About the team.", "4+ years of relevant working experience.")

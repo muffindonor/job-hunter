@@ -87,6 +87,20 @@ def test_a_hanging_taskkill_does_not_stop_startup(monkeypatch):
     js.kill_orphan_chromes(LOG)
 
 
+def test_chrome_cleanup_only_targets_the_pinned_chrome_folder(monkeypatch):
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="0\n", stderr="")
+    monkeypatch.setattr(js.sys, "platform", "win32")
+    monkeypatch.setattr(js.subprocess, "run", run)
+    monkeypatch.setattr(js, "_CHROME_DIR", js.Path("C:/it's here/chrome"))
+    js.kill_orphan_chromes(LOG)
+    assert len(calls) == 1 and "taskkill" not in calls[0]
+    assert "it''s here" in calls[0][-1] and "StartsWith" in calls[0][-1]
+
+
 def test_saving_returns_only_the_jobs_the_sheet_took(monkeypatch):
     monkeypatch.setattr(js.time, "sleep", lambda s: None)
     monkeypatch.setattr(js, "_build_row_format_requests", lambda ws, row: [])

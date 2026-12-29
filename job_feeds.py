@@ -33,6 +33,7 @@ TIMEOUT = 20
 FIELD_LIMIT = 1000          # characters kept per description/qualifications cell
 WORKDAY_MAX_JOBS = 400      # list entries read per Workday site
 SMARTRECRUITERS_MAX = 400
+WORKDAY_PAUSE = 1.5         # seconds between requests to a board read "newest only"
 FEED_RETRY_WAIT = 5         # seconds before the one retry of a feed that failed
 
 
@@ -56,7 +57,7 @@ def http_post_json(url: str, body: dict, timeout: int = TIMEOUT):
 
 # Heading on its own line ("Requirements", ":Requirements", "דרישות המשרה:"), or inline "Requirements: ..."
 REQUIREMENTS_HEADING_RE = re.compile(
-    r"^[ :]*(requirements?|(?:required )?qualifications|what we[’']re looking for|what you[’']ll bring"
+    r"^[ :]*(requirements?|(?:required )?qualifications|what we[’']re looking for|what you[’']ll bring|what we need to see"
     r"|דרישות(?: המשרה| התפקיד)?)[ :]*$"
     r"|(?:requirements|qualifications|דרישות(?: המשרה| התפקיד)?)\s*:",
     re.IGNORECASE | re.MULTILINE,
@@ -162,7 +163,15 @@ def _json(resp):
         raise ValueError(f"HTTP {getattr(resp, 'status_code', '?')}, not JSON: {start!r}") from None
 
 
-def workday_jobs(host: str, tenant: str, site: str, facets: dict, title_ok) -> list:
+def workday_jobs(host: str, tenant: str, site: str, facets: dict, title_ok,
+                 newest: int = None, seen: set = None) -> list:
+    """newest: read only that many of the latest jobs (Workday lists newest first when the
+    saved URL has filters; a plain text search is not in date order), with a pause between
+    requests, for big boards that answer "too many requests".
+    seen: postings opened by earlier runs. They aren't opened again, and the set is
+    updated to the ones opened so far that are still among the jobs read."""
+    if newest:
+        return _newest_workday_jobs(host, tenant, site, facets, title_ok, newest, seen if seen is not None else set())
     base = f"https://{host}/wday/cxs/{tenant}/{site}"
     body = {"limit": 20, "offset": 0, "searchText": "" if facets else "Israel", "appliedFacets": facets}
     listed = []
@@ -173,16 +182,50 @@ def workday_jobs(host: str, tenant: str, site: str, facets: dict, title_ok) -> l
         if not postings or body["offset"] + len(postings) >= page.get("total", 0):
             break
         body["offset"] += len(postings)
-    rows = []
+    # only fetch full postings for roles that can pass the filters
+    return [_workday_posting(host, tenant, site, p) for p in listed if title_ok(p.get("title", ""))]
+
+
+def _workday_posting(host: str, tenant: str, site: str, p: dict) -> dict:
+    """The full posting behind one entry of a Workday job list."""
+    info = _json(http_get(f"https://{host}/wday/cxs/{tenant}/{site}{p['externalPath']}",
+                          accept_json=True)).get("jobPostingInfo", {})
+    description, requirements = split_requirements(html_to_text(info.get("jobDescription")))
+    return _row(info.get("title") or p.get("title"), tenant.title(),
+                info.get("location") or p.get("locationsText"), description, requirements,
+                info.get("startDate") or p.get("postedOn"),
+                info.get("externalUrl") or f"https://{host}/{site}{p['externalPath']}")
+
+
+def _newest_workday_jobs(host: str, tenant: str, site: str, facets: dict, title_ok, newest: int, seen: set) -> list:
+    log = logging.getLogger("job_scraper")
+    body = {"limit": 20, "offset": 0, "searchText": "" if facets else "Israel", "appliedFacets": facets}
+    listed = []
+    while len(listed) < newest:
+        if listed:
+            time.sleep(WORKDAY_PAUSE)
+        body["offset"] = len(listed)
+        # the page's "total" is no guide here: it is 0 on every page but the first
+        postings = _json(http_post_json(f"https://{host}/wday/cxs/{tenant}/{site}/jobs", body)).get("jobPostings") or []
+        listed += postings
+        if len(postings) < body["limit"]:
+            break
+    listed = listed[:newest]
+    rows, opened = [], set()
     for p in listed:
-        if not title_ok(p.get("title", "")):
-            continue  # only fetch full postings for roles that can pass the filters
-        info = _json(http_get(base + p["externalPath"], accept_json=True)).get("jobPostingInfo", {})
-        description, requirements = split_requirements(html_to_text(info.get("jobDescription")))
-        rows.append(_row(info.get("title") or p.get("title"), tenant.title(),
-                         info.get("location") or p.get("locationsText"), description, requirements,
-                         info.get("startDate") or p.get("postedOn"),
-                         info.get("externalUrl") or f"https://{host}/{site}{p['externalPath']}"))
+        if p["externalPath"] in seen or not title_ok(p.get("title", "")):
+            continue
+        time.sleep(WORKDAY_PAUSE)
+        try:
+            rows.append(_workday_posting(host, tenant, site, p))
+        except Exception as e:   # most likely "too many requests": keep what was read, leave the rest for the next run
+            log.info("[feed] Stopped opening postings (%s) -- the next run opens the rest", str(e)[:100])
+            break
+        opened.add(p["externalPath"])
+    current = {p["externalPath"] for p in listed}
+    log.info("[feed] Newest %d jobs: opened %d, %d opened by earlier runs", len(listed), len(opened), len(current & seen))
+    seen.intersection_update(current)
+    seen.update(opened)
     return rows
 
 
@@ -409,10 +452,15 @@ def links_many_boards(page_html: str) -> bool:
     return len(boards) > 2
 
 
-def fetch_feed_jobs(url: str, log: logging.Logger, title_ok=lambda t: True):
-    """Jobs for url read straight from its hiring platform, or None to fall back to scraping."""
+def fetch_feed_jobs(url: str, log: logging.Logger, title_ok=lambda t: True, job_board: bool = False,
+                    newest: int = None, seen: set = None):
+    """Jobs for url read straight from its hiring platform, or None to fall back to scraping.
+    job_board: the page lists other companies' jobs, so a platform it links to isn't its own.
+    newest, seen: see workday_jobs(); other platforms ignore them."""
     try:
         found = detect_feed(url)
+        if found is None and job_board:
+            return None
         if found is None:
             resp = http_get(url, timeout=15)
             if resp.status_code >= 400:
@@ -425,13 +473,13 @@ def fetch_feed_jobs(url: str, log: logging.Logger, title_ok=lambda t: True):
             return None
         kind, p = found
         try:
-            rows = _read_feed(kind, p, url, title_ok)
+            rows = _read_feed(kind, p, url, title_ok, newest, seen)
         except Exception as e:
             # Some platforms now and then answer with an error page instead of their
             # data; scraping the page instead can pick up things that aren't jobs.
             log.info("[feed] %s feed failed (%s) -- retrying once", kind.title(), str(e)[:100])
             time.sleep(FEED_RETRY_WAIT)
-            rows = _read_feed(kind, p, url, title_ok)
+            rows = _read_feed(kind, p, url, title_ok, newest, seen)
         log.info("[feed] %s feed: %d job(s)", kind.title(), len(rows))
         return rows
     except Exception as e:
@@ -439,11 +487,11 @@ def fetch_feed_jobs(url: str, log: logging.Logger, title_ok=lambda t: True):
         return None
 
 
-def _read_feed(kind: str, p: dict, url: str, title_ok) -> list:
+def _read_feed(kind: str, p: dict, url: str, title_ok, newest: int = None, seen: set = None) -> list:
     if kind == "comeet":
         return comeet_jobs(p["name"], p["uid"], p["page_domain"])
     if kind == "workday":
-        return workday_jobs(p["host"], p["tenant"], p["site"], p["facets"], title_ok)
+        return workday_jobs(p["host"], p["tenant"], p["site"], p["facets"], title_ok, newest, seen)
     if kind == "ashby":
         return ashby_jobs(p["id"])
     if kind == "greenhouse":

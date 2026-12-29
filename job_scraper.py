@@ -413,7 +413,7 @@ OLLAMA_CONFIG = {
 
 # Software engineering role keywords (title matching)
 SW_KEYWORDS = {
-    "member of technical staff", "software engineer", "software developer", "developer", "engineer", "programmer",
+    "member of technical staff", "software engineer", "software architect", "software developer", "developer", "engineer", "programmer",
     "full stack", "fullstack", "frontend", "front-end", "backend", "back-end",
     "web developer", "mobile developer", "ios developer", "android developer",
     "react", "angular", "vue", "node.js", "python developer", "java developer",
@@ -458,6 +458,8 @@ ISRAELI_CITIES_HE = (
 # for location when it isn't displayed inline on the listing page, but for
 # these domains we know every posting is Israeli by definition.
 ISRAEL_ONLY_DOMAINS = set(LOCAL_CONFIG.get("israel_only_domains", []))
+# Big Workday boards read gently: only their newest N jobs, each opened once (see job_feeds.workday_jobs).
+NEWEST_ONLY = LOCAL_CONFIG.get("newest_only", {})
 
 # Keywords that mark a student/intern role -- skipped
 STUDENT_KEYWORDS = re.compile(
@@ -470,14 +472,15 @@ JUNIOR_KEYWORDS = re.compile(
 )
 
 # Keywords that identify a senior/leadership role -- excluded from Junior_Jobs
+# "Architect" alone isn't senior: some ask for 0-2 years, so the experience check decides.
 SENIOR_KEYWORDS = re.compile(
-    r"\b(senior|sr\b|principal|(?<!technical )staff|lead|leaders?|ciso|director|manager|head of|architect|vp|chief|distinguished|fellow)\b",
+    r"\b(senior|sr\b|principal|(?<!technical )staff|lead|leaders?|ciso|director|manager|head of|vp|chief|distinguished|fellow)\b",
     re.IGNORECASE
 )
 
 # Hebrew equivalents. No \b: Hebrew prefixes attach to the word ("לסטודנט").
 STUDENT_KEYWORDS_HE = re.compile(r"סטודנט|מתמחה|התמחות")
-SENIOR_KEYWORDS_HE  = re.compile(r"בכיר|ראש(?:[./]ת)? צוות|ר\"צ|מוביל(?:[./](?:ה|ת))? צוות|מנהל|ארכיטקט")
+SENIOR_KEYWORDS_HE  = re.compile(r"בכיר|ראש(?:[./]ת)? צוות|ר\"צ|מוביל(?:[./](?:ה|ת))? צוות|מנהל|ארכיטקט\S* ראשי")
 JUNIOR_KEYWORDS_HE  = re.compile(r"ג'וניור|ג׳וניור|זוטר|ללא ניסיון")
 
 # ATS platforms where the hiring company name lives in the URL path, not the domain.
@@ -730,7 +733,8 @@ def required_years(text: str, requirements_list: bool = False) -> int | None:
     """The most years of experience the text asks for as a minimum, or None. A range
     counts by its low end ("2-4 years" is 2), except that one starting at the limit wants
     more than the limit ("3-5 years" is 4); "over 2 years" is 3. Skips sentences
-    that only call it an advantage, "up to" limits, and numbers over 10 (a company's age).
+    that only call it an advantage, "up to" limits, and numbers over 10 (a company's age),
+    unless the requirements list itself asks for them as experience ("12+ years of experience").
 
     A number counts only next to experience wording, unless requirements_list says the
     text is the job's requirements ("5+ years, Python"). There each comma-separated item
@@ -744,7 +748,8 @@ def required_years(text: str, requirements_list: bool = False) -> int | None:
         for m in _YEARS_RE.finditer(segment):
             low = m["lo"].casefold()
             years = int(low) if low.isdigit() else _NUMBER_WORDS[low]
-            if years > 10 or _UPPER_LIMIT_RE.search(segment[:m.start()]):
+            is_age = years > 10 and not (requirements_list and years <= 20 and _EXPERIENCE_RE.search(segment))
+            if is_age or _UPPER_LIMIT_RE.search(segment[:m.start()]):
                 continue
             years += bool(m["over"])
             high = (m["hi"] or "0").casefold()
@@ -1024,7 +1029,7 @@ def _selenium_driver(log: logging.Logger):
         if driver_pid is not None:
             _force_kill_pid(driver_pid, log, label="selenium")
 
-        # Step 3: blanket sweep. chromedriver exiting does not guarantee Chrome's
+        # Step 3: sweep the pinned Chrome's leftovers. chromedriver exiting does not guarantee Chrome's
         # own process tree is gone -- the crashpad-handler subprocess is designed
         # to detach and outlive the browser it monitors, so it (and sometimes the
         # GPU/renderer processes) can survive even a clean driver.quit(). Since
@@ -1103,7 +1108,7 @@ def _uc_driver(log: logging.Logger):
         if driver_pid is not None:
             _force_kill_pid(driver_pid, log, label="uc")
 
-        # Blanket sweep -- see comment in _selenium_driver's finally block.
+        # Sweep the leftovers -- see comment in _selenium_driver's finally block.
         kill_orphan_chromes(log)
 
 
@@ -2212,28 +2217,25 @@ def kill_orphan_chromes(log: logging.Logger) -> None:
     script was interrupted mid-run (Ctrl+C, crash, Task Scheduler kill, etc.)
     and the context managers didn't get a chance to clean up.
 
-    Only kills processes owned by the current user to avoid touching
-    other users' Chrome sessions on a shared machine.
+    Only processes started from the scraper's own chrome/ folder are killed, so a
+    Chrome the user has open is left alone.
     """
     if sys.platform != "win32":
-        return  # taskkill is Windows-only; on Linux pkill would be used instead
+        return  # the pinned Chrome is a Windows build
 
-    targets = ("chrome.exe", "chromedriver.exe")
-    killed = 0
-    for name in targets:
-        try:
-            result = subprocess.run(
-                ["taskkill", "/F", "/IM", name, "/T"],
-                capture_output=True,
-                timeout=10,
-            )
-        except (subprocess.TimeoutExpired, OSError) as e:
-            log.warning("[startup] Could not clean up %s: %s", name, e)
-            continue
-        # returncode 128 = "process not found" -- that's fine, nothing to kill
-        if result.returncode == 0:
-            killed += 1
-    if killed:
+    folder = str(_CHROME_DIR.resolve()).replace("'", "''") + "\\"
+    command = (
+        "$p = @(Get-Process chrome,chromedriver -ErrorAction SilentlyContinue | Where-Object "
+        f"{{ $_.Path -and $_.Path.StartsWith('{folder}', [StringComparison]::OrdinalIgnoreCase) }}); "
+        "$p | Stop-Process -Force -ErrorAction SilentlyContinue; $p.Count"
+    )
+    try:
+        result = subprocess.run(["powershell", "-NoProfile", "-Command", command],
+                                capture_output=True, text=True, timeout=20)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        log.warning("[startup] Could not clean up leftover Chrome processes: %s", e)
+        return
+    if result.stdout.strip() not in ("", "0"):
         log.info("[startup] Cleaned up orphan Chrome processes from previous run")
         time.sleep(1)  # brief pause to let OS fully release ports/handles
 
@@ -2512,6 +2514,8 @@ def update_run_state(state: dict, url_results: list, urls: list, today: date) ->
             state["empty"].pop(r["url"], None)
     known = set(urls)
     state["empty"] = {u: e for u, e in state["empty"].items() if u in known}
+    if "seen" in state:
+        state["seen"] = {u: paths for u, paths in state["seen"].items() if u in known}
     return state
 
 
@@ -2696,6 +2700,7 @@ def main():
     # --urls file neither uses nor overwrites them.
     use_state = args.urls == parser.get_default("urls")
     run_state = load_run_state() if use_state else {"skipped": [], "empty": {}}
+    seen_postings = {u: set(paths) for u, paths in run_state.get("seen", {}).items()}
     urls, resting = plan_urls(all_urls, run_state, start_time.date())
     carried = sum(u in set(run_state["skipped"]) for u in urls)
     if carried:
@@ -2759,7 +2764,10 @@ def main():
         try:
             company = extract_company_from_url(url)
             # Hiring-platform data first; scrape the page and ask the AI only if there is none.
-            raw_jobs = job_feeds.fetch_feed_jobs(url, log, title_ok=title_can_pass)
+            raw_jobs = job_feeds.fetch_feed_jobs(url, log, title_ok=title_can_pass,
+                                                 job_board=domain.removeprefix("www.") in ISRAEL_ONLY_DOMAINS,
+                                                 newest=NEWEST_ONLY.get(domain),
+                                                 seen=seen_postings.setdefault(url, set()) if domain in NEWEST_ONLY else None)
             via = "feed"
             if raw_jobs is None:
                 via = "ai"
@@ -2817,6 +2825,9 @@ def main():
     # -- 8. Save to Sheets -----------------------------------------------------
     save_pending()
     if use_state:
+        # After a failed write to the sheet the old list stays, so the next run opens those postings again.
+        if not _run["not_written"]:
+            run_state["seen"] = {u: sorted(paths) for u, paths in seen_postings.items() if paths}
         try:
             save_run_state(update_run_state(run_state, url_results, all_urls, start_time.date()))
         except OSError as e:

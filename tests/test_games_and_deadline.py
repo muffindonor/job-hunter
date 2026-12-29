@@ -128,6 +128,9 @@ def test_state_update_counts_empty_ai_pages_and_resets_on_jobs(tmp_path):
     js.update_run_state(state, results, urls, today)
     assert state == {"skipped": ["https://c.example"],
                      "empty": {"https://a.example": {"runs": 3, "last_checked": "2026-01-10"}}}
+    state["seen"] = {urls[0]: ["/job/1"], "https://removed.example/": ["/job/2"]}
+    js.update_run_state(state, [], urls, today)
+    assert state["seen"] == {urls[0]: ["/job/1"]}
     js.save_run_state(state, tmp_path / "s.json")
     assert js.load_run_state(tmp_path / "s.json") == state
 

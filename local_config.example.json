@@ -1,6 +1,7 @@
 {
   "_comment": "Copy to local_config.json (git-ignored) and fill in your own companies. Every key is optional.",
   "israel_only_domains": ["israeli-job-board.example"],
+  "newest_only": {"example.wd5.myworkdayjobs.com": 40},
   "js_rendered_domains": ["careers.example-company.com"],
   "company_names": {
     "examplecorp": "ExampleCorp Ltd"
