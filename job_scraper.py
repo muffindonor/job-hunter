@@ -213,6 +213,7 @@ def write_debug_report(
       SAVED    -- at least one job written to the sheet
       SKIPPED  -- not reached: the run ended at its time limit
       RESTING  -- not visited: no jobs found several runs in a row, checked every few days
+      REFUSED  -- the site refused its job list ("too many requests"); the next run asks again
     An optional "via" ("feed" or "ai") says how the jobs were read.
     """
     failed   = [r for r in url_results if r["status"] == "FAILED"]
@@ -221,6 +222,7 @@ def write_debug_report(
     saved    = [r for r in url_results if r["status"] == "SAVED"]
     skipped  = [r for r in url_results if r["status"] == "SKIPPED"]
     resting  = [r for r in url_results if r["status"] == "RESTING"]
+    refused  = [r for r in url_results if r["status"] == "REFUSED"]
 
     def tag(r):
         return " [feed]" if r.get("via") == "feed" else ""
@@ -247,10 +249,11 @@ def write_debug_report(
         sep2,
         f"  {'SAVED':<10} {len(saved):>3}  -- URL sources that produced jobs",
         f"  {'FILTERED':<10} {len(filtered):>3}  -- scraped OK, all jobs rejected (senior/non-IL/duplicate)",
-        f"  {'NO_JOBS':<10} {len(no_jobs):>3}  -- scraped OK, AI found nothing",
+        f"  {'NO_JOBS':<10} {len(no_jobs):>3}  -- scraped OK, nothing found, or nothing new on a Workday site",
         f"  {'FAILED':<10} {len(failed):>3}  -- could not scrape (blocked/broken URL)",
         f"  {'SKIPPED':<10} {len(skipped):>3}  -- not reached, run ended at its time limit",
         f"  {'RESTING':<10} {len(resting):>3}  -- not visited, no jobs several runs in a row",
+        f"  {'REFUSED':<10} {len(refused):>3}  -- the site refused its job list, asked again next run",
         f"  {'VIA FEED':<10} {sum(r.get('via') == 'feed' for r in url_results):>3}  -- read from a hiring platform's data, no AI",
         sep2,
         "",
@@ -270,6 +273,13 @@ def write_debug_report(
             lines.append(f"  {r['url']}")
         lines.append("")
 
+    if refused:
+        lines.append("  xx REFUSED URLs  (the site answered \"too many requests\"; the log below says why, the next run asks again)")
+        lines.append(sep2)
+        for r in refused:
+            lines.append(f"  {r['url']}")
+        lines.append("")
+
     if failed:
         lines.append("  !! FAILED URLs  (check / update these in company_urls.txt)")
         lines.append(sep2)
@@ -286,12 +296,12 @@ def write_debug_report(
         lines.append("")
 
     if no_jobs:
-        lines.append("  -- NO_JOBS URLs  (page loaded, AI extracted nothing)")
+        lines.append("  -- NO_JOBS URLs  (page loaded, no jobs or no new ones)")
         lines.append("     May be a listing page with no matching roles right now,")
         lines.append("     or the URL points to a category/tag page rather than jobs.")
         lines.append(sep2)
         for r in no_jobs:
-            lines.append(f"  {r['url']}")
+            lines.append(f"  {r['url']}{tag(r)}")
         lines.append("")
 
     if saved:
@@ -458,7 +468,7 @@ ISRAELI_CITIES_HE = (
 # for location when it isn't displayed inline on the listing page, but for
 # these domains we know every posting is Israeli by definition.
 ISRAEL_ONLY_DOMAINS = set(LOCAL_CONFIG.get("israel_only_domains", []))
-# Big Workday boards read gently: only their newest N jobs, each opened once (see job_feeds.workday_jobs).
+# Big Workday boards: read only their newest N jobs (see job_feeds.workday_jobs).
 NEWEST_ONLY = LOCAL_CONFIG.get("newest_only", {})
 
 # Keywords that mark a student/intern role -- skipped
@@ -2761,13 +2771,14 @@ def main():
         domain = urlparse(url).netloc
         log.info("[%d/%d] %s", i, len(urls), domain)
 
+        seen_before = set(seen_postings.get(url, ()))
         try:
             company = extract_company_from_url(url)
             # Hiring-platform data first; scrape the page and ask the AI only if there is none.
             raw_jobs = job_feeds.fetch_feed_jobs(url, log, title_ok=title_can_pass,
                                                  job_board=domain.removeprefix("www.") in ISRAEL_ONLY_DOMAINS,
                                                  newest=NEWEST_ONLY.get(domain),
-                                                 seen=seen_postings.setdefault(url, set()) if domain in NEWEST_ONLY else None)
+                                                 seen=seen_postings.setdefault(url, set()))
             via = "feed"
             if raw_jobs is None:
                 via = "ai"
@@ -2804,7 +2815,12 @@ def main():
                 url_results.append({"url": url, "status": "SAVED" if n_saved else "FILTERED",
                                     "jobs_found": len(raw_jobs), "jobs_saved": n_saved, "via": via})
 
+        except job_feeds.TooManyRequests as e:
+            log.warning("  The site refused its job list (%s) -- the next run asks again", str(e)[:250])
+            url_results.append({"url": url, "status": "REFUSED", "jobs_found": 0, "jobs_saved": 0})
+
         except Exception as e:
+            seen_postings[url] = seen_before   # its jobs were lost: open them again next run
             log.error("  Unexpected error: %s", e)
             if args.debug:
                 log.debug(traceback.format_exc())
@@ -2852,6 +2868,9 @@ def main():
         print(f"  Not reached:    {skipped} URL(s) -- run ended at its time limit; the next run starts with them")
     if resting:
         print(f"  Resting:        {len(resting)} URL(s) with no jobs lately, checked every {REST_DAYS} days")
+    refused = sum(r["status"] == "REFUSED" for r in url_results)
+    if refused:
+        print(f"  Refused:        {refused} site(s) answered \"too many requests\"; the next run asks again")
     print(f"  New jobs saved: {total}")
     if failed_urls:
         print(f"  Failed URLs:    {len(failed_urls)}")

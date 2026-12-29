@@ -171,6 +171,7 @@ def test_workday_fetches_details_only_for_titles_that_can_pass(monkeypatch):
                                  "jobDescription": "<p>Write code.</p><p>Requirements:</p><ul><li>C++</li></ul>",
                                  "externalUrl": "https://acme.wd5.myworkdayjobs.com/Site/job/Haifa/Junior_R1"}}
     posts, gets = [], []
+    monkeypatch.setattr(jf.time, "sleep", lambda s: None)
     monkeypatch.setattr(jf, "http_post_json", lambda url, body: posts.append(body) or FakeResponse(listing))
     monkeypatch.setattr(jf, "http_get", lambda url, **kw: gets.append(url) or FakeResponse(detail))
     rows = jf.workday_jobs("acme.wd5.myworkdayjobs.com", "acme", "Site", {"x": ["1"]},
@@ -279,6 +280,37 @@ def test_newest_only_keeps_what_it_read_when_the_site_refuses(monkeypatch):
     assert seen == {"/job/0", "/job/1"}               # the other three are opened next run
 
 
+def test_newest_only_skips_a_broken_posting_and_reads_the_rest(monkeypatch):
+    opened, _ = _big_board(monkeypatch, 5)
+    working = jf.http_get
+
+    def http_get(url, **kw):
+        if url.endswith("/1"):
+            return type("R", (), {"status_code": 500, "text": "<html>", "json": lambda self: json.loads("<html>")})()
+        return working(url, **kw)
+    monkeypatch.setattr(jf, "http_get", http_get)
+    seen = set()
+    assert len(_newest(40, seen)) == 4
+    assert seen == {"/job/0", "/job/2", "/job/3", "/job/4"}     # the broken one is tried again next run
+
+
+def test_newest_only_gives_up_on_a_site_that_does_not_answer(monkeypatch):
+    _big_board(monkeypatch, 10)
+    tried = []
+
+    def http_get(url, **kw):
+        tried.append(url)
+        raise TimeoutError("no answer")
+    monkeypatch.setattr(jf, "http_get", http_get)
+    assert _newest(40, set()) == [] and len(tried) == 3
+
+
+def test_a_refusal_is_recognised_even_with_a_json_body():
+    refusal = type("R", (), {"status_code": 429, "text": "{}", "json": lambda self: {}})()
+    with pytest.raises(jf.TooManyRequests):
+        jf._json(refusal)
+
+
 def test_newest_only_reaches_workday_from_the_url(monkeypatch):
     opened, asked = _big_board(monkeypatch, 100)
     seen = set()
@@ -289,3 +321,69 @@ def test_newest_only_reaches_workday_from_the_url(monkeypatch):
 def test_split_requirements_at_what_we_need_to_see():
     text = "About the team.\nWhat we need to see:\n4+ years of relevant working experience."
     assert jf.split_requirements(text) == ("About the team.", "4+ years of relevant working experience.")
+
+
+def _refusal(**headers):
+    page = "<html><head><style>body { color: red }</style></head><body>Just a moment</body></html>"
+    return type("R", (), {"status_code": 429, "text": page, "headers": headers})()
+
+
+def test_a_whole_workday_list_is_read(monkeypatch):
+    opened, asked = _big_board(monkeypatch, 103)
+    seen = set()
+    rows = _newest(None, seen, title_ok=lambda t: t == "Engineer 102")
+    assert asked == [0, 20, 40, 60, 80, 100]     # not just two pages, though page 2 says "total": 0
+    assert opened == ["102"] and len(rows) == 1 and seen == {"/job/102"}
+
+
+def _refuse_lists(monkeypatch, refused, answer):
+    """The nth requests for the job list in `refused` get `answer` instead."""
+    working, calls, waits = jf.http_post_json, [], []
+
+    def http_post_json(url, body, **kw):
+        calls.append(body["offset"])
+        return answer if len(calls) in refused else working(url, body, **kw)
+    monkeypatch.setattr(jf, "http_post_json", http_post_json)
+    monkeypatch.setattr(jf.time, "sleep", waits.append)
+    return calls, waits
+
+
+def test_a_refused_list_is_asked_for_once_more(monkeypatch):
+    _big_board(monkeypatch, 5)
+    calls, waits = _refuse_lists(monkeypatch, {1}, _refusal(**{"Retry-After": "12"}))
+    assert len(_newest(None, set())) == 5 and calls == [0, 0] and waits[0] == 12
+
+
+def test_a_list_refused_twice_is_not_scraped_from_the_page(monkeypatch):
+    _big_board(monkeypatch, 5)
+    calls, _ = _refuse_lists(monkeypatch, {1, 2}, _refusal())
+    seen = {"/job/0"}
+    with pytest.raises(jf.TooManyRequests, match="HTTP 429.*Just a moment"):
+        jf.fetch_feed_jobs("https://acme.wd5.myworkdayjobs.com/Site?x=1", LOG, seen=seen)
+    assert calls == [0, 0] and seen == {"/job/0"}
+
+
+def test_a_check_for_bots_is_taken_as_a_no(monkeypatch):
+    _big_board(monkeypatch, 5)
+    page = _refusal(**{"cf-mitigated": "challenge"})
+    type(page).text = "<body>Security Check. Client IP: 203.0.113.7</body>"
+    calls, waits = _refuse_lists(monkeypatch, {1}, page)
+    with pytest.raises(jf.TooManyRequests, match="check for bots") as refusal:
+        _newest(None, set())
+    assert calls == [0] and waits == [] and "203.0.113.7" not in str(refusal.value)
+
+
+def test_a_long_wait_is_left_to_the_next_run(monkeypatch):
+    _big_board(monkeypatch, 5)
+    calls, waits = _refuse_lists(monkeypatch, {1}, _refusal(**{"Retry-After": "3600"}))
+    with pytest.raises(jf.TooManyRequests):
+        _newest(None, set())
+    assert calls == [0] and waits == []
+
+
+def test_a_list_refused_partway_keeps_what_it_has_and_forgets_nothing(monkeypatch):
+    opened, _ = _big_board(monkeypatch, 60)
+    _refuse_lists(monkeypatch, {2, 3}, _refusal())
+    seen = {"/job/1", "/job/45"}
+    assert len(_newest(None, seen)) == 19
+    assert "/job/45" in seen and len(seen) == 21     # 45 wasn't reached, so it may still be listed

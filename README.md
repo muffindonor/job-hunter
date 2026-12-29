@@ -21,7 +21,7 @@ An unattended Python pipeline that collects junior and entry-level software jobs
 5. **Filters**: software roles only (English and Hebrew keywords), Israeli locations only, seniors and leads rejected, jobs asking for 4 or more years of experience rejected, old postings dropped.
 6. **Deduplicates** against everything already in the sheet.
 7. **Writes** new rows to the `Junior_Jobs` tab, inserted at the top so it reads newest to oldest.
-8. **Reports**: every run writes a debug report that classifies each source as `SAVED`, `FILTERED`, `NO_JOBS`, `FAILED`, `SKIPPED` or `RESTING`, and marks sources read from platform data.
+8. **Reports**: every run writes a debug report that classifies each source as `SAVED`, `FILTERED`, `NO_JOBS`, `FAILED`, `SKIPPED`, `RESTING` or `REFUSED`, and marks sources read from platform data.
 
 ## How it works
 
@@ -35,7 +35,9 @@ Many career pages are a hiring platform's widget, and the platform publishes the
 | Ashby, Greenhouse, Lever (incl. EU), SmartRecruiters | their public job-board APIs |
 | Single-file JSON feeds | configured per site in `local_config.json` |
 
-A big Workday board can be listed under `newest_only` in `local_config.json` with a number of jobs: the scraper then reads only that many of its newest jobs, opens each posting once (the ones already opened are remembered in `run_state.json`) and pauses between requests (the saved URL needs a location filter, because only filtered lists are newest first), so the site doesn't refuse it for asking too often. If it is refused anyway, the postings left are opened on the next run.
+Workday often refuses requests with HTTP 429, more so the more postings are opened. At least some of these are a check for bots ("Security Check"), which the scraper takes as a no and doesn't try to pass. So on Workday sites each posting is opened once (the ones already opened are remembered in `run_state.json`), with a pause between requests. After a refusal the scraper keeps what it read and opens the rest on the next run. If the job list itself is refused, it is asked for once more (not after a check for bots); if that fails too, the site is reported as `REFUSED` and left for the next run, and the log records the reason the site gave. To have already opened postings read again, for example after loosening the filters, delete `"seen"` from `run_state.json`.
+
+A very big board can also be listed under `newest_only` in `local_config.json` with a number of jobs, to read only that many of its newest. The saved URL needs a filter, because only filtered lists are newest first, and not on every board.
 
 This gives exact titles, locations, dates and per-job links, and skips the AI step for those pages. Full postings are fetched only for titles that can pass the role filter. Detection only trusts explicit markers: a Comeet ID is accepted from a `comeet_uid`-style field or a hosted-page link, never from any number that looks like one, and a Comeet board linked from a company page must list that company's domain. A feed that fails is retried once after 5 seconds, because platforms sometimes answer with an error page instead of their data; the log then shows the HTTP status and the start of what came back. If it fails again or the page has none, the page goes through the normal scraping path.
 

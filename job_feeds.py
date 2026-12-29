@@ -33,7 +33,8 @@ TIMEOUT = 20
 FIELD_LIMIT = 1000          # characters kept per description/qualifications cell
 WORKDAY_MAX_JOBS = 400      # list entries read per Workday site
 SMARTRECRUITERS_MAX = 400
-WORKDAY_PAUSE = 1.5         # seconds between requests to a board read "newest only"
+WORKDAY_PAUSE = 1.5         # seconds between requests to a Workday site
+WORKDAY_MAX_WAIT = 30       # longest "retry after" waited for when a job list is refused
 FEED_RETRY_WAIT = 5         # seconds before the one retry of a feed that failed
 
 
@@ -154,8 +155,26 @@ _WORKDAY_SITE_RE = re.compile(
 _WORKDAY_NOT_SITE = {"wday", "job", "jobs", "login"}
 
 
+class TooManyRequests(ValueError):
+    """The site refused a request (HTTP 429). Says what the site gave as the reason, to
+    tell a limit on requests from a check for bots."""
+
+    def __init__(self, resp):
+        headers = {k.lower(): v for k, v in dict(getattr(resp, "headers", None) or {}).items()}
+        wait = str(headers.get("retry-after", ""))
+        self.retry_after = int(wait) if wait.isdigit() else None
+        self.bot_check = headers.get("cf-mitigated") == "challenge"
+        page = re.sub(r"<(style|script)\b.*?</\1>", " ", str(getattr(resp, "text", "")), flags=re.DOTALL | re.IGNORECASE)
+        said = [f"{name}: {headers[name]}" for name in ("cf-mitigated", "retry-after") if name in headers]
+        text = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "...", " ".join(html_to_text(page).split()))   # no IP address in the logs
+        said.append(f"page says {text[:60]!r}")
+        super().__init__(("a check for bots, " if self.bot_check else "") + "HTTP 429, " + ", ".join(said))
+
+
 def _json(resp):
     """The response's JSON; when it isn't JSON, an error that says what came back instead."""
+    if getattr(resp, "status_code", 200) == 429:
+        raise TooManyRequests(resp)
     try:
         return resp.json()
     except ValueError:
@@ -165,25 +184,75 @@ def _json(resp):
 
 def workday_jobs(host: str, tenant: str, site: str, facets: dict, title_ok,
                  newest: int = None, seen: set = None) -> list:
-    """newest: read only that many of the latest jobs (Workday lists newest first when the
-    saved URL has filters; a plain text search is not in date order), with a pause between
-    requests, for big boards that answer "too many requests".
-    seen: postings opened by earlier runs. They aren't opened again, and the set is
-    updated to the ones opened so far that are still among the jobs read."""
-    if newest:
-        return _newest_workday_jobs(host, tenant, site, facets, title_ok, newest, seen if seen is not None else set())
-    base = f"https://{host}/wday/cxs/{tenant}/{site}"
+    """The postings earlier runs haven't opened, whose titles can pass the filters.
+
+    Workday often refuses requests (HTTP 429), and the more postings are opened the likelier
+    it gets. So each posting is opened once, with a pause between requests, and after a
+    refusal the postings already read are kept and the rest left for the next run. A refused
+    job list raises TooManyRequests.
+
+    newest: read only that many of the latest jobs. Workday lists newest first only when the
+    saved URL has filters, and not on every board.
+    seen: postings opened by earlier runs. It is updated to the ones opened so far, without
+    those no longer listed."""
+    log = logging.getLogger("job_scraper")
+    seen = seen if seen is not None else set()
+    listed, complete = _workday_list(host, tenant, site, facets, newest or WORKDAY_MAX_JOBS)
+    rows, opened, failed = [], set(), 0
+    for path, p in listed.items():
+        if path in seen or not title_ok(p.get("title", "")):
+            continue
+        time.sleep(WORKDAY_PAUSE)
+        try:
+            rows.append(_workday_posting(host, tenant, site, p))
+        except Exception as e:
+            # One broken posting must not hide the ones after it, so only a refusal, or a
+            # site that keeps failing to answer at all, ends the reading.
+            failed += not isinstance(e, ValueError)
+            if isinstance(e, TooManyRequests) or failed == 3:
+                log.info("[feed] Stopped opening postings (%s) -- the next run opens the rest", str(e)[:250])
+                break
+            log.info("[feed] Skipped a posting that didn't open (%s): %s", str(e)[:100], p.get("title"))
+            continue
+        opened.add(path)
+    log.info("[feed] %d jobs listed%s: opened %d, %d opened by earlier runs", len(listed),
+             "" if complete else " (part of the list)", len(opened), len(seen & listed.keys()))
+    if complete:
+        seen.intersection_update(listed)
+    seen.update(opened)
+    return rows
+
+
+def _workday_list(host: str, tenant: str, site: str, facets: dict, limit: int) -> tuple:
+    """({path: entry} for up to limit listed jobs, whether the list was read to its end)."""
+    log = logging.getLogger("job_scraper")
     body = {"limit": 20, "offset": 0, "searchText": "" if facets else "Israel", "appliedFacets": facets}
-    listed = []
-    while body["offset"] < WORKDAY_MAX_JOBS:
-        page = _json(http_post_json(base + "/jobs", body))
+    listed, total, retried = {}, 0, False
+    while body["offset"] < limit:
+        if body["offset"]:
+            time.sleep(WORKDAY_PAUSE)
+        try:
+            page = _json(http_post_json(f"https://{host}/wday/cxs/{tenant}/{site}/jobs", body))
+        except TooManyRequests as e:
+            wait = FEED_RETRY_WAIT if e.retry_after is None else e.retry_after
+            # Without the list there is nothing to read, so ask once more, unless the site is
+            # checking for bots: that is a no, not a "slow down".
+            if not retried and not e.bot_check and wait <= WORKDAY_MAX_WAIT:
+                retried = True
+                log.info("[feed] Job list refused (%s) -- asking once more in %d s", str(e)[:250], wait)
+                time.sleep(wait)
+                continue
+            if not listed:
+                raise
+            log.info("[feed] Job list refused partway (%s)", str(e)[:250])
+            return listed, False
         postings = page.get("jobPostings") or []
-        listed += postings
-        if not postings or body["offset"] + len(postings) >= page.get("total", 0):
-            break
+        total = total or page.get("total") or 0   # only the first page has it; the others say 0
+        listed.update((p["externalPath"], p) for p in postings if p.get("externalPath"))
         body["offset"] += len(postings)
-    # only fetch full postings for roles that can pass the filters
-    return [_workday_posting(host, tenant, site, p) for p in listed if title_ok(p.get("title", ""))]
+        if not postings or (body["offset"] >= total if total else len(postings) < body["limit"]):
+            break
+    return dict(list(listed.items())[:limit]), True
 
 
 def _workday_posting(host: str, tenant: str, site: str, p: dict) -> dict:
@@ -195,38 +264,6 @@ def _workday_posting(host: str, tenant: str, site: str, p: dict) -> dict:
                 info.get("location") or p.get("locationsText"), description, requirements,
                 info.get("startDate") or p.get("postedOn"),
                 info.get("externalUrl") or f"https://{host}/{site}{p['externalPath']}")
-
-
-def _newest_workday_jobs(host: str, tenant: str, site: str, facets: dict, title_ok, newest: int, seen: set) -> list:
-    log = logging.getLogger("job_scraper")
-    body = {"limit": 20, "offset": 0, "searchText": "" if facets else "Israel", "appliedFacets": facets}
-    listed = []
-    while len(listed) < newest:
-        if listed:
-            time.sleep(WORKDAY_PAUSE)
-        body["offset"] = len(listed)
-        # the page's "total" is no guide here: it is 0 on every page but the first
-        postings = _json(http_post_json(f"https://{host}/wday/cxs/{tenant}/{site}/jobs", body)).get("jobPostings") or []
-        listed += postings
-        if len(postings) < body["limit"]:
-            break
-    listed = listed[:newest]
-    rows, opened = [], set()
-    for p in listed:
-        if p["externalPath"] in seen or not title_ok(p.get("title", "")):
-            continue
-        time.sleep(WORKDAY_PAUSE)
-        try:
-            rows.append(_workday_posting(host, tenant, site, p))
-        except Exception as e:   # most likely "too many requests": keep what was read, leave the rest for the next run
-            log.info("[feed] Stopped opening postings (%s) -- the next run opens the rest", str(e)[:100])
-            break
-        opened.add(p["externalPath"])
-    current = {p["externalPath"] for p in listed}
-    log.info("[feed] Newest %d jobs: opened %d, %d opened by earlier runs", len(listed), len(opened), len(current & seen))
-    seen.intersection_update(current)
-    seen.update(opened)
-    return rows
 
 
 def _workday_facets(query: str) -> dict:
@@ -456,7 +493,8 @@ def fetch_feed_jobs(url: str, log: logging.Logger, title_ok=lambda t: True, job_
                     newest: int = None, seen: set = None):
     """Jobs for url read straight from its hiring platform, or None to fall back to scraping.
     job_board: the page lists other companies' jobs, so a platform it links to isn't its own.
-    newest, seen: see workday_jobs(); other platforms ignore them."""
+    newest, seen: see workday_jobs(); other platforms ignore them.
+    Raises TooManyRequests when a site refuses its job list: its page would be refused too."""
     try:
         found = detect_feed(url)
         if found is None and job_board:
@@ -474,6 +512,8 @@ def fetch_feed_jobs(url: str, log: logging.Logger, title_ok=lambda t: True, job_
         kind, p = found
         try:
             rows = _read_feed(kind, p, url, title_ok, newest, seen)
+        except TooManyRequests:
+            raise
         except Exception as e:
             # Some platforms now and then answer with an error page instead of their
             # data; scraping the page instead can pick up things that aren't jobs.
@@ -482,6 +522,8 @@ def fetch_feed_jobs(url: str, log: logging.Logger, title_ok=lambda t: True, job_
             rows = _read_feed(kind, p, url, title_ok, newest, seen)
         log.info("[feed] %s feed: %d job(s)", kind.title(), len(rows))
         return rows
+    except TooManyRequests:
+        raise
     except Exception as e:
         log.info("[feed] No usable feed (%s) -- scraping the page instead", str(e)[:100])
         return None
